@@ -6,7 +6,7 @@ description = "基于 Rust 和 GPUI 构建的 macOS 原生浏览器标签式文�
 
 [dependencies]
 gpui = "0.3"
-gpui_platform = { version = "0.3", features = ["runtime_shaders"] }
+gpui_platform = { version = "0.3", features = ["runtime_shaders", "font-kit"] }
 nucleo-matcher = "0.3"
 jwalk = "0.9"
 notify = "9"

@@ -2459,6 +2459,7 @@ impl WorkspaceView {
 
                             let mut row = div()
                                 .id(("row", idx))
+                                .w_full()
                                 .flex()
                                 .items_center()
                                 .h(px(30.0))
