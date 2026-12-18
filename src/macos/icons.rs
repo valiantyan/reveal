@@ -6,12 +6,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// macOS 原生文件图标与图片缩略图双级缓存（避免 PNG 编解码往返，并支持 `.app` 异步加载）
+/// macOS 原生文件图标与图片缩略图双级缓存（支持失败负缓存与 `.app` 异步加载）
 #[derive(Default)]
 pub struct IconCache {
-    icons: Mutex<HashMap<String, Arc<RenderImage>>>,
+    icons: Mutex<HashMap<String, Option<Arc<RenderImage>>>>,
     inflight_icons: Mutex<HashSet<String>>,
-    thumbnails: Mutex<HashMap<PathBuf, Arc<RenderImage>>>,
+    thumbnails: Mutex<HashMap<PathBuf, Option<Arc<RenderImage>>>>,
     inflight_thumbs: Mutex<HashSet<PathBuf>>,
 }
 
@@ -24,8 +24,8 @@ impl IconCache {
         is_dir && path.extension().and_then(|e| e.to_str()) == Some("app")
     }
 
-    /// 命中缓存直接返回；非 `.app` 按扩展名同步缓存，`.app` 返回 None 交由后台异步加载避免卡顿
-    pub fn get_cached_icon(&self, path: &Path, is_dir: bool) -> Option<Arc<RenderImage>> {
+    /// 返回 `Some(Some(img))` 表示命中有效图标，`Some(None)` 表示已记录失败负缓存，`None` 表示未加载
+    pub fn lookup_icon(&self, path: &Path, is_dir: bool) -> Option<Option<Arc<RenderImage>>> {
         let key = icon_cache_key(path, is_dir);
         self.icons.lock().get(&key).cloned()
     }
@@ -46,35 +46,34 @@ impl IconCache {
                 return false;
             }
         }
-        let loaded = if let Some(img) = load_macos_icon_render_image(path, 32) {
+        let result = load_macos_icon_render_image(path, 32).map(Arc::new);
+        let loaded = result.is_some();
+        {
             let mut guard = self.icons.lock();
             if guard.len() > 512 {
                 guard.clear();
             }
-            guard.insert(key.clone(), Arc::new(img));
-            true
-        } else {
-            false
-        };
+            guard.insert(key.clone(), result);
+        }
         self.inflight_icons.lock().remove(&key);
         loaded
     }
 
     pub fn icon_for_path_sync(&self, path: &Path, is_dir: bool) -> Option<Arc<RenderImage>> {
-        if let Some(cached) = self.get_cached_icon(path, is_dir) {
-            return Some(cached);
+        if let Some(cached) = self.lookup_icon(path, is_dir) {
+            return cached;
         }
-        let img = load_macos_icon_render_image(path, 32)?;
-        let arc = Arc::new(img);
+        let result = load_macos_icon_render_image(path, 32).map(Arc::new);
         let mut guard = self.icons.lock();
         if guard.len() > 512 {
             guard.clear();
         }
-        guard.insert(icon_cache_key(path, is_dir), Arc::clone(&arc));
-        Some(arc)
+        guard.insert(icon_cache_key(path, is_dir), result.clone());
+        result
     }
 
-    pub fn get_thumbnail(&self, path: &Path) -> Option<Arc<RenderImage>> {
+    /// 返回 `Some(Some(img))` 命中有效缩略图，`Some(None)` 命中失败负缓存，`None` 未加载
+    pub fn lookup_thumbnail(&self, path: &Path) -> Option<Option<Arc<RenderImage>>> {
         self.thumbnails.lock().get(path).cloned()
     }
 
@@ -88,16 +87,15 @@ impl IconCache {
                 return false;
             }
         }
-        let loaded = if let Some(img) = decode_thumbnail(path, 160) {
+        let result = decode_thumbnail(path, 160).map(Arc::new);
+        let loaded = result.is_some();
+        {
             let mut guard = self.thumbnails.lock();
             if guard.len() > 256 {
                 guard.clear();
             }
-            guard.insert(path.to_path_buf(), Arc::new(img));
-            true
-        } else {
-            false
-        };
+            guard.insert(path.to_path_buf(), result);
+        }
         self.inflight_thumbs.lock().remove(path);
         loaded
     }
@@ -211,7 +209,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn load_native_macos_icon_and_thumbnail() {
+    fn load_native_macos_icon_thumbnail_and_negative_cache() {
         let dir = tempdir().unwrap();
         let cache = IconCache::new();
         let dir_icon = cache.icon_for_path_sync(dir.path(), true);
@@ -224,6 +222,12 @@ mod tests {
         let img = image::RgbaImage::from_pixel(32, 32, image::Rgba([255, 0, 0, 255]));
         img.save(&img_path).unwrap();
         assert!(cache.load_thumbnail_if_needed(&img_path));
-        assert!(cache.get_thumbnail(&img_path).is_some());
+        assert!(matches!(cache.lookup_thumbnail(&img_path), Some(Some(_))));
+
+        // 损坏图片应写入失败负缓存，后续不再重复读盘解码
+        let bad_img = dir.path().join("corrupt.png");
+        std::fs::write(&bad_img, b"not-a-png").unwrap();
+        assert!(!cache.load_thumbnail_if_needed(&bad_img));
+        assert!(matches!(cache.lookup_thumbnail(&bad_img), Some(None)));
     }
 }

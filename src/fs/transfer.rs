@@ -298,13 +298,11 @@ fn execute_transfer(
         );
 
         let transfer_res: Result<()> = match op {
-            TransferOp::Move => {
-                if std::fs::rename(src, &target).is_ok() {
-                    Ok(())
-                } else {
-                    if total_bytes == 0 {
-                        total_bytes = compute_size(src);
-                    }
+            TransferOp::Move => match std::fs::rename(src, &target) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
+                    // 仅在真正跨卷（EXDEV）时回退复制+删除，权限错误等直接上抛避免留下孤立副本
+                    total_bytes = total_bytes.saturating_add(compute_size(src));
                     copy_recursive(
                         engine,
                         owner_window_id,
@@ -331,7 +329,8 @@ fn execute_transfer(
                         Ok(())
                     })
                 }
-            }
+                Err(err) => Err(err.into()),
+            },
             TransferOp::Copy => copy_recursive(
                 engine,
                 owner_window_id,

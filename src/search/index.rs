@@ -223,8 +223,9 @@ impl GlobalIndex {
                         elapsed_ms: 0,
                     };
                 }
-                this.start_fs_watcher();
+                // 先完成全量扫描再开启 FSEvents，避免扫描完成前收到根目录事件触发重复扫描
                 this.rebuild_blocking();
+                this.start_fs_watcher();
             })
             .ok();
     }
@@ -266,6 +267,10 @@ impl GlobalIndex {
     }
 
     pub fn upsert_path(&self, path: &Path) {
+        // 索引根目录本身不在 entries 中，忽略根目录自身的 mtime/属性变更事件，避免整棵子树在回调线程重扫
+        if self.roots.read().iter().any(|r| r == path) {
+            return;
+        }
         let excluded = self.excluded.read().clone();
         if is_excluded(path, &excluded) {
             return;
@@ -620,6 +625,11 @@ mod tests {
         assert!(by_name_only.hits.is_empty());
         let by_path = index.search(&SearchQuery::parse("views/tab"), 10, &cancel);
         assert_eq!(by_path.hits.len(), 1);
+
+        // 根目录本身触发 upsert_path 不应插入根目录条目
+        let before = index.entry_count();
+        index.upsert_path(&root);
+        assert_eq!(index.entry_count(), before);
     }
 
     #[test]

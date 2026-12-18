@@ -578,33 +578,47 @@ impl WorkspaceView {
                                             MouseButton::Left,
                                             cx.listener(|this, _, _, cx| {
                                                 if let Some(list) = this.confirm_perm_delete.take() {
-                                                    match delete_permanently(&list) {
-                                                        Ok(()) => {
-                                                            let index = std::sync::Arc::clone(
-                                                                &this.services.index,
-                                                            );
-                                                            cx.background_executor()
-                                                                .spawn(async move {
-                                                                    for p in &list {
-                                                                        index.remove_path(p);
-                                                                    }
-                                                                })
-                                                                .detach();
-                                                            this.reload_active_tab(cx);
-                                                            this.show_toast(
-                                                                "已永久删除选中项目",
-                                                                false,
-                                                                cx,
-                                                            );
-                                                        }
-                                                        Err(e) => {
-                                                            this.show_toast(
-                                                                e.to_string(),
-                                                                true,
-                                                                cx,
-                                                            );
-                                                        }
-                                                    }
+                                                    let index =
+                                                        std::sync::Arc::clone(&this.services.index);
+                                                    this.show_toast(
+                                                        "正在后台永久删除...",
+                                                        false,
+                                                        cx,
+                                                    );
+                                                    // 递归删除与索引移除均在后台顺序执行，完成后再刷新视图
+                                                    cx.spawn(async move |this, cx| {
+                                                        let res = cx
+                                                            .background_executor()
+                                                            .spawn(async move {
+                                                                delete_permanently(&list)?;
+                                                                for p in &list {
+                                                                    index.remove_path(p);
+                                                                }
+                                                                Ok::<(), anyhow::Error>(())
+                                                            })
+                                                            .await;
+                                                        let _ = this.update(cx, |this, cx| {
+                                                            match res {
+                                                                Ok(()) => {
+                                                                    this.reload_active_tab(cx);
+                                                                    this.show_toast(
+                                                                        "已永久删除选中项目",
+                                                                        false,
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                                Err(e) => {
+                                                                    this.reload_active_tab(cx);
+                                                                    this.show_toast(
+                                                                        e.to_string(),
+                                                                        true,
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            }
+                                                        });
+                                                    })
+                                                    .detach();
                                                 }
                                             }),
                                         )

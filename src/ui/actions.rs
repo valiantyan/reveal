@@ -3,6 +3,7 @@ use gpui::{App, KeyBinding, actions};
 actions!(
     reveal,
     [
+        QuitApp,
         OpenSelected,
         RenameSelected,
         QuickLook,
@@ -107,7 +108,9 @@ pub fn register_keybindings(cx: &mut App) {
             Some("Workspace && !TextInput"),
         ),
         KeyBinding::new("escape", EscapeAction, Some("Workspace && !TextInput")),
+        KeyBinding::new("escape", EscapeAction, Some("ModalOpen && !TextInput")),
         // 窗口级全局快捷键（无论焦点在列表还是输入框均生效）
+        KeyBinding::new("cmd-q", QuitApp, None),
         KeyBinding::new("cmd-t", NewTab, None),
         KeyBinding::new("cmd-w", CloseTab, None),
         KeyBinding::new("cmd-shift-t", ReopenTab, None),

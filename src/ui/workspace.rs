@@ -518,11 +518,23 @@ impl WorkspaceView {
         }
     }
 
+    fn invalidate_pending_search(&mut self) {
+        self.search_cancel.store(true, Ordering::Relaxed);
+        self.search_generation += 1;
+    }
+
+    fn has_open_modal(&self) -> bool {
+        self.show_settings
+            || self.confirm_perm_delete.is_some()
+            || !self.conflict_queue.is_empty()
+    }
+
     pub(crate) fn reload_active_tab(&mut self, cx: &mut Context<Self>) {
         self.renaming_path = None;
         self.context_menu = None;
         match self.tab_bar.active().kind.clone() {
             TabKind::Directory(dir) => {
+                self.invalidate_pending_search();
                 let sort = self.tab_bar.active().sort;
                 match list_directory(&dir, self.show_hidden, sort) {
                     Ok(list) => {
@@ -578,7 +590,7 @@ impl WorkspaceView {
 
     fn trigger_search(&mut self, raw: String, cx: &mut Context<Self>) {
         if raw.trim().is_empty() {
-            self.search_cancel.store(true, Ordering::Relaxed);
+            self.invalidate_pending_search();
             self.search_results = None;
             if self.tab_bar.active().is_search_tab() {
                 let fallback = self.tab_bar.active().current_dir().clone();
@@ -664,7 +676,7 @@ impl WorkspaceView {
     }
 
     fn clear_live_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search_cancel.store(true, Ordering::Relaxed);
+        self.invalidate_pending_search();
         self.search_results = None;
         self.search_input.update(cx, |i, cx| i.set_value("", cx));
         if self.tab_bar.active().is_search_tab() {
@@ -815,17 +827,30 @@ impl WorkspaceView {
         };
         match rename_entry(&from, &new_name) {
             Ok(to) => {
-                // 索引子树更新放在后台线程执行，防止大目录重命名阻塞 UI 主线程
+                // 索引子树更新在后台完成后再刷新搜索结果，避免全局搜索 Tab 刷新竞态
                 let index = Arc::clone(&self.services.index);
                 let to_bg = to.clone();
-                cx.background_executor()
-                    .spawn(async move {
-                        index.remove_path(&from);
-                        index.upsert_path(&to_bg);
-                    })
-                    .detach();
-                self.reload_active_tab(cx);
-                self.tab_bar.active_mut().selected.insert(to);
+                let is_search_view =
+                    self.tab_bar.active().is_search_tab() || self.search_results.is_some();
+                if !is_search_view {
+                    self.reload_active_tab(cx);
+                    self.tab_bar.active_mut().selected.insert(to.clone());
+                }
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .spawn(async move {
+                            index.remove_path(&from);
+                            index.upsert_path(&to_bg);
+                        })
+                        .await;
+                    if is_search_view {
+                        let _ = this.update(cx, |this, cx| {
+                            this.reload_active_tab(cx);
+                            this.tab_bar.active_mut().selected.insert(to);
+                        });
+                    }
+                })
+                .detach();
             }
             Err(e) => self.show_toast(e.to_string(), true, cx),
         }
@@ -1120,21 +1145,27 @@ impl WorkspaceView {
             return;
         }
         let n = selected.len();
-        match move_to_trash(&selected) {
-            Ok(()) => {
-                let index = Arc::clone(&self.services.index);
-                cx.background_executor()
-                    .spawn(async move {
-                        for p in &selected {
-                            index.remove_path(p);
-                        }
-                    })
-                    .detach();
-                self.reload_active_tab(cx);
-                self.show_toast(format!("已移入废纸篓 ({n} 项)"), false, cx);
-            }
-            Err(e) => self.show_toast(e.to_string(), true, cx),
-        }
+        let index = Arc::clone(&self.services.index);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    move_to_trash(&selected)?;
+                    for p in &selected {
+                        index.remove_path(p);
+                    }
+                    Ok::<(), anyhow::Error>(())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(()) => {
+                    this.reload_active_tab(cx);
+                    this.show_toast(format!("已移入废纸篓 ({n} 项)"), false, cx);
+                }
+                Err(e) => this.show_toast(e.to_string(), true, cx),
+            });
+        })
+        .detach();
     }
 
     fn on_permanent_delete(
@@ -1942,58 +1973,65 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if prefer_thumbnail && entry.is_image() {
-            if let Some(thumb) = self.services.icons.get_thumbnail(&entry.path) {
-                return img(thumb)
-                    .w(px(size_px))
-                    .h(px(size_px))
-                    .rounded_md()
-                    .into_any_element();
-            } else if !self.services.icons.is_thumbnail_inflight(&entry.path) {
-                let icons = Arc::clone(&self.services.icons);
-                let path = entry.path.clone();
-                cx.spawn(async move |this, cx| {
-                    let loaded = cx
-                        .background_executor()
-                        .spawn(async move { icons.load_thumbnail_if_needed(&path) })
-                        .await;
-                    if loaded {
-                        let _ = this.update(cx, |_, cx| cx.notify());
-                    }
-                })
-                .detach();
+            match self.services.icons.lookup_thumbnail(&entry.path) {
+                Some(Some(thumb)) => {
+                    return img(thumb)
+                        .w(px(size_px))
+                        .h(px(size_px))
+                        .rounded_md()
+                        .into_any_element();
+                }
+                Some(None) => {
+                    // 失败负缓存命中：不再重复读盘解码，回落普通文件图标
+                }
+                None if !self.services.icons.is_thumbnail_inflight(&entry.path) => {
+                    let icons = Arc::clone(&self.services.icons);
+                    let path = entry.path.clone();
+                    cx.spawn(async move |this, cx| {
+                        let loaded = cx
+                            .background_executor()
+                            .spawn(async move { icons.load_thumbnail_if_needed(&path) })
+                            .await;
+                        if loaded {
+                            let _ = this.update(cx, |_, cx| cx.notify());
+                        }
+                    })
+                    .detach();
+                }
+                None => {}
             }
         }
 
-        // `.app` 图标按路径独立缓存，走后台异步加载避免浏览 `/Applications` 时阻塞主线程
+        // `.app` 图标按路径独立缓存，走后台异步加载（带失败负缓存）避免浏览 `/Applications` 时阻塞主线程
         if IconCache::is_app_bundle(&entry.path, entry.is_dir) {
-            if let Some(icon) = self
-                .services
-                .icons
-                .get_cached_icon(&entry.path, entry.is_dir)
-            {
-                return img(icon)
-                    .w(px(size_px))
-                    .h(px(size_px))
-                    .into_any_element();
-            }
-            if !self
-                .services
-                .icons
-                .is_icon_inflight(&entry.path, entry.is_dir)
-            {
-                let icons = Arc::clone(&self.services.icons);
-                let path = entry.path.clone();
-                let is_dir = entry.is_dir;
-                cx.spawn(async move |this, cx| {
-                    let loaded = cx
-                        .background_executor()
-                        .spawn(async move { icons.load_icon_if_needed(&path, is_dir) })
-                        .await;
-                    if loaded {
-                        let _ = this.update(cx, |_, cx| cx.notify());
-                    }
-                })
-                .detach();
+            match self.services.icons.lookup_icon(&entry.path, entry.is_dir) {
+                Some(Some(icon)) => {
+                    return img(icon)
+                        .w(px(size_px))
+                        .h(px(size_px))
+                        .into_any_element();
+                }
+                Some(None) => {}
+                None if !self
+                    .services
+                    .icons
+                    .is_icon_inflight(&entry.path, entry.is_dir) =>
+                {
+                    let icons = Arc::clone(&self.services.icons);
+                    let path = entry.path.clone();
+                    let is_dir = entry.is_dir;
+                    cx.spawn(async move |this, cx| {
+                        let loaded = cx
+                            .background_executor()
+                            .spawn(async move { icons.load_icon_if_needed(&path, is_dir) })
+                            .await;
+                        if loaded {
+                            let _ = this.update(cx, |_, cx| cx.notify());
+                        }
+                    })
+                    .detach();
+                }
+                None => {}
             }
             return div()
                 .w(px(size_px))
@@ -2598,7 +2636,11 @@ impl Render for WorkspaceView {
             .flex_col()
             .bg(colors.window_bg)
             .text_color(colors.text_primary)
-            .key_context("Workspace")
+            .key_context(if self.has_open_modal() {
+                "ModalOpen"
+            } else {
+                "Workspace"
+            })
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_open_selected))
             .on_action(cx.listener(Self::on_rename_selected))
