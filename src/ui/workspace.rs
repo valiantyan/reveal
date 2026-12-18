@@ -4,8 +4,8 @@ use crate::fs::{
     create_unique_folder, list_directory, move_to_trash, rename_entry,
 };
 use crate::macos::{
-    ClipboardIntent, FileClipboard, IconCache, QuickLookController, VolumeInfo,
-    list_mounted_volumes, open_path,
+    ClipboardIntent, FileClipboard, IconCache, IconSize, QuickLookController, VolumeInfo,
+    classify_file_badge, list_mounted_volumes, open_path,
 };
 use crate::model::{
     FileEntry, PinnedSearch, SearchScope, SortColumn, SortOrder, TabBarModel, TabId, TabKind,
@@ -16,10 +16,11 @@ use crate::ui::actions::*;
 use crate::ui::text_input::{InputEvent, TextInput};
 use crate::ui::theme::ThemeColors;
 use gpui::{
-    AnyElement, App, Context, Entity, ExternalPaths, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString,
-    Styled, Subscription, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds,
-    WindowOptions, div, img, point, prelude::*, px, size, uniform_list,
+    AnyElement, App, ClickEvent, Context, Entity, ExternalPaths, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
+    Render, SharedString, Styled, Subscription, TitlebarOptions, UniformListScrollHandle, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, div, img, point, prelude::*, px, rgb,
+    size, uniform_list,
 };
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -176,10 +177,11 @@ impl WorkspaceView {
         let bounds = gpui::Bounds::centered(None, size(px(1160.0), px(740.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_background: WindowBackgroundAppearance::Blurred,
             titlebar: Some(TitlebarOptions {
                 title: Some("Reveal".into()),
                 appears_transparent: true,
-                traffic_light_position: Some(point(px(12.0), px(12.0))),
+                traffic_light_position: Some(point(px(14.0), px(15.0))),
             }),
             ..Default::default()
         };
@@ -921,24 +923,39 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn handle_entry_left_click(
+    fn handle_entry_click(
         &mut self,
         idx: usize,
         path: PathBuf,
-        ev: &MouseDownEvent,
+        ev: &ClickEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.renaming_path.as_ref() == Some(&path) {
+            return;
+        }
         self.context_menu = None;
         self.renaming_path = None;
         self.editing_path = false;
         window.focus(&self.focus_handle, cx);
-        if ev.click_count >= 2 {
-            self.navigate_to(path, ev.modifiers.platform, cx);
-        } else if ev.modifiers.platform && is_browsable_dir(&path) {
-            self.navigate_to(path, true, cx);
+        let mods = ev.modifiers();
+        let browsable = is_browsable_dir(&path);
+
+        if mods.shift {
+            self.select_index(idx, false, true, cx);
+        } else if mods.platform {
+            if browsable {
+                self.navigate_to(path, true, cx);
+            } else {
+                self.select_index(idx, true, false, cx);
+            }
+        } else if browsable {
+            // 文件夹单击直接进入（采用 on_click 触发，按住拖拽文件夹时不会误进入）
+            self.navigate_to(path, false, cx);
+        } else if ev.click_count() >= 2 {
+            self.navigate_to(path, false, cx);
         } else {
-            self.select_index(idx, ev.modifiers.platform, ev.modifiers.shift, cx);
+            self.select_index(idx, false, false, cx);
         }
     }
 
@@ -1477,6 +1494,63 @@ impl WorkspaceView {
 
     // ---- 渲染区块 ----
 
+    fn render_sf_icon(
+        &self,
+        symbol: &str,
+        tint_rgb: u32,
+        size_px: f32,
+        fallback: &'static str,
+    ) -> AnyElement {
+        if let Some(icon) = self
+            .services
+            .icons
+            .sf_symbol(symbol, tint_rgb, size_px.round().max(10.0) as u32)
+        {
+            img(icon)
+                .w(px(size_px))
+                .h(px(size_px))
+                .flex_shrink_0()
+                .into_any_element()
+        } else {
+            div()
+                .w(px(size_px))
+                .h(px(size_px))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(tint_rgb))
+                .child(fallback)
+                .into_any_element()
+        }
+    }
+
+    fn sidebar_symbol_for_path(path: &Path, colors: ThemeColors) -> (&'static str, u32) {
+        if let Some(home) = dirs::home_dir() {
+            if path == home {
+                return ("house.fill", colors.accent_rgb);
+            }
+            if path.parent() == Some(home.as_path())
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            {
+                return match name {
+                    "Desktop" => ("macwindow", 0x38bdf8),
+                    "Downloads" => ("arrow.down.circle.fill", 0x34d399),
+                    "Documents" => ("doc.text.fill", 0x60a5fa),
+                    "Pictures" => ("photo.fill", 0xf472b6),
+                    "Music" => ("music.note", 0xfb7185),
+                    "Movies" => ("film.fill", 0xfbbf24),
+                    "Applications" => ("square.grid.2x2.fill", 0xa78bfa),
+                    _ => ("folder.fill", colors.accent_rgb),
+                };
+            }
+        }
+        if path == Path::new("/Applications") {
+            return ("square.grid.2x2.fill", 0xa78bfa);
+        }
+        ("folder.fill", colors.accent_rgb)
+    }
+
     fn render_tab_bar(&self, colors: ThemeColors, cx: &mut Context<Self>) -> impl IntoElement {
         let active_id = self.tab_bar.active_id;
         let has_closed = !self.tab_bar.closed_stack.is_empty();
@@ -1493,15 +1567,20 @@ impl WorkspaceView {
                 let title = SharedString::from(tab.title());
                 let tab_dir = tab.current_dir().clone();
 
-                let bg = if is_active {
-                    colors.tab_active_bg
-                } else {
-                    colors.tabbar_bg
-                };
                 let text_col = if is_active {
                     colors.text_primary
                 } else {
                     colors.text_muted
+                };
+
+                let (tab_sym, tab_tint) = if is_search {
+                    ("magnifyingglass", colors.accent_rgb)
+                } else if is_pinned {
+                    ("pin.fill", colors.accent_rgb)
+                } else if is_active {
+                    Self::sidebar_symbol_for_path(&tab_dir, colors)
+                } else {
+                    ("folder.fill", colors.icon_muted_rgb)
                 };
 
                 let drag_payload = DraggedTab {
@@ -1515,26 +1594,26 @@ impl WorkspaceView {
                     .items_center()
                     .gap_1p5()
                     .h(px(28.0))
-                    .px_2p5()
-                    .when(is_pinned, |d| d.max_w(px(120.0)))
-                    .when(!is_pinned, |d| d.min_w(px(108.0)).max_w(px(190.0)))
-                    .rounded_md()
-                    .bg(bg)
-                    .border_1()
-                    .border_color(if is_active {
-                        colors.border
-                    } else {
-                        gpui::transparent_black()
+                    .px_3()
+                    .when(is_pinned, |d| d.max_w(px(128.0)))
+                    .when(!is_pinned, |d| d.min_w(px(116.0)).max_w(px(200.0)))
+                    .rounded_full()
+                    .when(is_active, |d| {
+                        d.bg(colors.glass_pill_gradient())
+                            .border_1()
+                            .border_color(colors.glass_border_strong)
+                            .shadow(colors.pill_shadows())
+                    })
+                    .when(!is_active, |d| {
+                        d.bg(gpui::transparent_black())
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .hover(move |s| {
+                                s.bg(colors.control_bg).border_color(colors.glass_border)
+                            })
                     })
                     .text_xs()
                     .text_color(text_col)
-                    .hover(move |s| {
-                        if !is_active {
-                            s.bg(colors.tab_hover_bg)
-                        } else {
-                            s
-                        }
-                    })
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1584,7 +1663,7 @@ impl WorkspaceView {
                     }))
                     .when(!is_search, |d| {
                         d.drag_over::<DraggedFiles>(move |style, _, _, _| {
-                            style.border_color(colors.accent).bg(colors.tab_active_bg)
+                            style.border_color(colors.accent).bg(colors.control_hover_bg)
                         })
                         .on_drop(cx.listener(move |this, drag: &DraggedFiles, window, cx| {
                             let op = if window.modifiers().alt {
@@ -1596,13 +1675,7 @@ impl WorkspaceView {
                             cx.notify();
                         }))
                     })
-                    .child(if is_search {
-                        "🔍"
-                    } else if is_pinned {
-                        "📌"
-                    } else {
-                        "📁"
-                    })
+                    .child(self.render_sf_icon(tab_sym, tab_tint, 13.0, "•"))
                     .child(
                         div()
                             .flex_1()
@@ -1615,11 +1688,16 @@ impl WorkspaceView {
                         d.child(
                             div()
                                 .id(("tab-close", id))
-                                .px_1()
-                                .rounded_sm()
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
                                 .text_color(colors.text_muted)
                                 .hover(|s| {
-                                    s.bg(colors.row_hover_bg).text_color(colors.text_primary)
+                                    s.bg(colors.control_hover_bg)
+                                        .text_color(colors.text_primary)
                                 })
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -1637,7 +1715,12 @@ impl WorkspaceView {
                                         }
                                     }),
                                 )
-                                .child("×"),
+                                .child(self.render_sf_icon(
+                                    "xmark",
+                                    colors.icon_muted_rgb,
+                                    9.0,
+                                    "×",
+                                )),
                         )
                     })
                     .into_any_element()
@@ -1647,19 +1730,17 @@ impl WorkspaceView {
         div()
             .flex()
             .items_center()
-            .h(px(38.0))
-            .pl(px(78.0))
-            .pr_2()
-            .gap_1()
+            .h(px(42.0))
+            .pl(px(80.0))
+            .pr_3()
+            .gap_1p5()
             .bg(colors.tabbar_bg)
-            .border_b_1()
-            .border_color(colors.border)
             .child(
                 div()
                     .id("tab-strip-scroll")
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap_1p5()
                     .flex_1()
                     .overflow_x_scroll()
                     .children(tabs_els),
@@ -1670,18 +1751,19 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(26.0))
-                    .h(px(26.0))
-                    .rounded_md()
-                    .text_sm()
-                    .text_color(colors.text_muted)
-                    .hover(|s| s.bg(colors.tab_hover_bg).text_color(colors.text_primary))
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded_full()
+                    .bg(colors.control_bg)
+                    .border_1()
+                    .border_color(colors.glass_border)
+                    .hover(|s| s.bg(colors.control_hover_bg))
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| this.on_new_tab(&NewTab, window, cx)),
                     )
-                    .child("+"),
+                    .child(self.render_sf_icon("plus", colors.icon_primary_rgb, 12.0, "+")),
             )
             .when(has_closed, |d| {
                 d.child(
@@ -1690,12 +1772,13 @@ impl WorkspaceView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .w(px(26.0))
-                        .h(px(26.0))
-                        .rounded_md()
-                        .text_xs()
-                        .text_color(colors.text_muted)
-                        .hover(|s| s.bg(colors.tab_hover_bg).text_color(colors.text_primary))
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded_full()
+                        .bg(colors.control_bg)
+                        .border_1()
+                        .border_color(colors.glass_border)
+                        .hover(|s| s.bg(colors.control_hover_bg))
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1703,7 +1786,12 @@ impl WorkspaceView {
                                 this.on_reopen_tab(&ReopenTab, window, cx);
                             }),
                         )
-                        .child("↺"),
+                        .child(self.render_sf_icon(
+                            "arrow.uturn.backward",
+                            colors.icon_primary_rgb,
+                            12.0,
+                            "↺",
+                        )),
                 )
             })
     }
@@ -1727,22 +1815,25 @@ impl WorkspaceView {
             crumbs.push((label, acc.clone()));
         }
 
-        let nav_btn = |id: &'static str, label: &'static str, enabled: bool| {
+        let nav_btn = |id: &'static str, symbol: &'static str, fallback: &'static str, enabled: bool| {
+            let tint = if enabled {
+                colors.icon_primary_rgb
+            } else {
+                colors.icon_muted_rgb
+            };
             div()
                 .id(id)
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .text_xs()
-                .text_color(if enabled {
-                    colors.text_primary
-                } else {
-                    colors.text_muted
-                })
+                .w(px(26.0))
+                .h(px(26.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .when(!enabled, |d| d.opacity(0.42))
                 .when(enabled, |d| {
-                    d.hover(|s| s.bg(colors.row_hover_bg)).cursor_pointer()
+                    d.hover(|s| s.bg(colors.control_hover_bg)).cursor_pointer()
                 })
-                .child(label)
+                .child(self.render_sf_icon(symbol, tint, 13.0, fallback))
         };
 
         let scope_is_global = self.search_scope == SearchScope::Global;
@@ -1751,50 +1842,61 @@ impl WorkspaceView {
             .flex()
             .items_center()
             .gap_2()
-            .h(px(40.0))
-            .px_2p5()
-            .bg(colors.toolbar_bg)
-            .border_b_1()
-            .border_color(colors.border)
+            .h(px(44.0))
+            .px_3()
+            .pb_1()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_0p5()
+                    .px_1()
+                    .h(px(32.0))
+                    .rounded_full()
+                    .bg(colors.control_bg)
+                    .border_1()
+                    .border_color(colors.glass_border)
+                    .shadow(colors.pill_shadows())
                     .child(
-                        nav_btn("btn-sidebar", "◧", true).on_mouse_down(
+                        nav_btn("btn-sidebar", "sidebar.left", "◧", true).on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, w, cx| {
                                 this.on_toggle_sidebar(&ToggleSidebar, w, cx);
                             }),
                         ),
                     )
-                    .child(nav_btn("btn-back", "←", can_back).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, w, cx| this.on_go_back(&GoBack, w, cx)),
-                    ))
-                    .child(nav_btn("btn-fwd", "→", can_fwd).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, w, cx| this.on_go_forward(&GoForward, w, cx)),
-                    ))
                     .child(
-                        nav_btn("btn-up", "↑", current_dir.parent().is_some()).on_mouse_down(
+                        nav_btn("btn-back", "chevron.left", "←", can_back).on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, w, cx| this.on_go_up(&GoUp, w, cx)),
+                            cx.listener(|this, _, w, cx| this.on_go_back(&GoBack, w, cx)),
                         ),
+                    )
+                    .child(
+                        nav_btn("btn-fwd", "chevron.right", "→", can_fwd).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, w, cx| this.on_go_forward(&GoForward, w, cx)),
+                        ),
+                    )
+                    .child(
+                        nav_btn("btn-up", "chevron.up", "↑", current_dir.parent().is_some())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, cx| this.on_go_up(&GoUp, w, cx)),
+                            ),
                     ),
             )
             .child(if self.editing_path {
                 div()
                     .flex_1()
-                    .h(px(28.0))
-                    .px_2()
+                    .h(px(32.0))
+                    .px_3()
                     .flex()
                     .items_center()
-                    .rounded_md()
+                    .rounded_full()
                     .bg(colors.surface_bg)
                     .border_1()
                     .border_color(colors.accent)
+                    .shadow(colors.pill_shadows())
                     .text_xs()
                     .child(self.path_input.clone())
                     .into_any_element()
@@ -1802,15 +1904,16 @@ impl WorkspaceView {
                 div()
                     .id("breadcrumb-bar")
                     .flex_1()
-                    .h(px(28.0))
-                    .px_2()
+                    .h(px(32.0))
+                    .px_3()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .rounded_md()
-                    .bg(colors.surface_bg)
+                    .rounded_full()
+                    .bg(colors.control_bg)
                     .border_1()
-                    .border_color(colors.border)
+                    .border_color(colors.glass_border)
+                    .shadow(colors.pill_shadows())
                     .overflow_hidden()
                     .text_xs()
                     .on_mouse_down(
@@ -1827,15 +1930,21 @@ impl WorkspaceView {
                             .items_center()
                             .gap_1()
                             .when(idx > 0, |d| {
-                                d.child(div().text_color(colors.text_muted).child("/"))
+                                d.child(self.render_sf_icon(
+                                    "chevron.right",
+                                    colors.icon_muted_rgb,
+                                    9.0,
+                                    "/",
+                                ))
                             })
                             .child(
                                 div()
                                     .id(("crumb", idx))
-                                    .px_1()
-                                    .rounded_sm()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_full()
                                     .text_color(colors.text_primary)
-                                    .hover(|s| s.bg(colors.row_hover_bg))
+                                    .hover(|s| s.bg(colors.control_hover_bg))
                                     .cursor_pointer()
                                     .whitespace_nowrap()
                                     .on_mouse_down(
@@ -1859,29 +1968,36 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .w(px(300.0))
-                    .h(px(28.0))
-                    .px_1p5()
-                    .rounded_md()
-                    .bg(colors.surface_bg)
+                    .w(px(310.0))
+                    .h(px(32.0))
+                    .px_2()
+                    .rounded_full()
+                    .bg(colors.control_bg)
                     .border_1()
-                    .border_color(colors.border)
+                    .border_color(colors.glass_border)
+                    .shadow(colors.pill_shadows())
                     .text_xs()
+                    .child(self.render_sf_icon(
+                        "magnifyingglass",
+                        colors.icon_muted_rgb,
+                        12.0,
+                        "?",
+                    ))
                     .child(
                         div()
                             .id("search-scope-pill")
-                            .px_1p5()
+                            .px_2()
                             .py_0p5()
-                            .rounded_sm()
-                            .bg(if scope_is_global {
-                                colors.accent
-                            } else {
-                                colors.tab_active_bg
+                            .rounded_full()
+                            .when(scope_is_global, |d| {
+                                d.bg(colors.selection_gradient())
+                                    .text_color(colors.accent_fg)
                             })
-                            .text_color(if scope_is_global {
-                                colors.accent_fg
-                            } else {
-                                colors.text_primary
+                            .when(!scope_is_global, |d| {
+                                d.bg(colors.glass_pill_gradient())
+                                    .border_1()
+                                    .border_color(colors.glass_border)
+                                    .text_color(colors.text_primary)
                             })
                             .cursor_pointer()
                             .whitespace_nowrap()
@@ -1919,9 +2035,9 @@ impl WorkspaceView {
                             div()
                                 .id("pin-search-btn")
                                 .px_1()
-                                .rounded_sm()
+                                .rounded_full()
                                 .text_color(colors.accent)
-                                .hover(|s| s.bg(colors.row_hover_bg))
+                                .hover(|s| s.bg(colors.control_hover_bg))
                                 .cursor_pointer()
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -1934,10 +2050,13 @@ impl WorkspaceView {
                         .child(
                             div()
                                 .id("clear-search-btn")
-                                .px_1()
-                                .rounded_sm()
-                                .text_color(colors.text_muted)
-                                .hover(|s| s.bg(colors.row_hover_bg))
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .hover(|s| s.bg(colors.control_hover_bg))
                                 .cursor_pointer()
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -1945,7 +2064,12 @@ impl WorkspaceView {
                                         this.clear_live_search(window, cx);
                                     }),
                                 )
-                                .child("×"),
+                                .child(self.render_sf_icon(
+                                    "xmark.circle.fill",
+                                    colors.icon_muted_rgb,
+                                    12.0,
+                                    "×",
+                                )),
                         )
                     }),
             )
@@ -1954,18 +2078,28 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .gap_1()
+                    .px_1()
+                    .h(px(32.0))
+                    .rounded_full()
+                    .bg(colors.control_bg)
+                    .border_1()
+                    .border_color(colors.glass_border)
+                    .shadow(colors.pill_shadows())
                     .text_xs()
                     .child(
                         div()
                             .id("view-toggle")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2p5()
+                            .h(px(24.0))
+                            .rounded_full()
+                            .bg(colors.glass_pill_gradient())
                             .border_1()
-                            .border_color(colors.border)
-                            .bg(colors.surface_bg)
+                            .border_color(colors.glass_border)
                             .text_color(colors.text_primary)
-                            .hover(|s| s.bg(colors.row_hover_bg))
+                            .hover(|s| s.bg(colors.control_hover_bg))
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -1974,22 +2108,34 @@ impl WorkspaceView {
                                 }),
                             )
                             .child(match view_mode {
-                                ViewMode::List => "≡ 列表",
-                                ViewMode::Grid => "⊞ 网格",
+                                ViewMode::List => self.render_sf_icon(
+                                    "list.bullet",
+                                    colors.icon_primary_rgb,
+                                    12.0,
+                                    "≡",
+                                ),
+                                ViewMode::Grid => self.render_sf_icon(
+                                    "square.grid.2x2",
+                                    colors.icon_primary_rgb,
+                                    12.0,
+                                    "⊞",
+                                ),
+                            })
+                            .child(match view_mode {
+                                ViewMode::List => "列表",
+                                ViewMode::Grid => "网格",
                             }),
                     )
                     .child(
                         div()
                             .id("hidden-toggle")
-                            .px_1p5()
-                            .py_1()
-                            .rounded_md()
-                            .text_color(if self.show_hidden {
-                                colors.accent
-                            } else {
-                                colors.text_muted
-                            })
-                            .hover(|s| s.bg(colors.row_hover_bg))
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .hover(|s| s.bg(colors.control_hover_bg))
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -1997,16 +2143,27 @@ impl WorkspaceView {
                                     this.on_toggle_hidden(&ToggleHidden, w, cx);
                                 }),
                             )
-                            .child(".*"),
+                            .child(self.render_sf_icon(
+                                if self.show_hidden { "eye.fill" } else { "eye.slash" },
+                                if self.show_hidden {
+                                    colors.accent_rgb
+                                } else {
+                                    colors.icon_muted_rgb
+                                },
+                                13.0,
+                                ".*",
+                            )),
                     )
                     .child(
                         div()
                             .id("theme-toggle")
-                            .px_1p5()
-                            .py_1()
-                            .rounded_md()
-                            .text_color(colors.text_muted)
-                            .hover(|s| s.bg(colors.row_hover_bg).text_color(colors.text_primary))
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .hover(|s| s.bg(colors.control_hover_bg))
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -2025,19 +2182,36 @@ impl WorkspaceView {
                                 }),
                             )
                             .child(match self.theme_mode {
-                                ThemeMode::System => "◐",
-                                ThemeMode::Dark => "☾",
-                                ThemeMode::Light => "☀",
+                                ThemeMode::System => self.render_sf_icon(
+                                    "circle.lefthalf.filled",
+                                    colors.icon_primary_rgb,
+                                    13.0,
+                                    "◐",
+                                ),
+                                ThemeMode::Dark => self.render_sf_icon(
+                                    "moon.fill",
+                                    colors.accent_rgb,
+                                    13.0,
+                                    "☾",
+                                ),
+                                ThemeMode::Light => self.render_sf_icon(
+                                    "sun.max.fill",
+                                    0xf59e0b,
+                                    13.0,
+                                    "☀",
+                                ),
                             }),
                     )
                     .child(
                         div()
                             .id("settings-btn")
-                            .px_1p5()
-                            .py_1()
-                            .rounded_md()
-                            .text_color(colors.text_muted)
-                            .hover(|s| s.bg(colors.row_hover_bg).text_color(colors.text_primary))
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .hover(|s| s.bg(colors.control_hover_bg))
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -2047,7 +2221,12 @@ impl WorkspaceView {
                                     cx.notify();
                                 }),
                             )
-                            .child("⚙"),
+                            .child(self.render_sf_icon(
+                                "gearshape",
+                                colors.icon_muted_rgb,
+                                13.0,
+                                "⚙",
+                            )),
                     ),
             )
     }
@@ -2058,33 +2237,43 @@ impl WorkspaceView {
         let trash_dir = dirs::home_dir().map(|h| h.join(".Trash"));
 
         let render_item = |id_key: String,
-                           icon: &'static str,
+                           symbol: &'static str,
+                           tint_rgb: u32,
                            label: String,
                            path: PathBuf,
                            active: bool,
                            is_trash: bool,
                            cx: &mut Context<Self>| {
             let drop_dir = path.clone();
+            let icon_tint = if active {
+                colors.accent_rgb
+            } else {
+                tint_rgb
+            };
             div()
                 .id(SharedString::from(id_key))
                 .flex()
                 .items_center()
-                .gap_2()
-                .px_2()
+                .gap_2p5()
+                .px_2p5()
                 .py_1p5()
-                .rounded_md()
+                .rounded(px(10.0))
                 .text_xs()
-                .bg(if active {
-                    colors.tab_active_bg
-                } else {
-                    gpui::transparent_black()
+                .when(active, |d| {
+                    d.bg(colors.glass_pill_gradient())
+                        .border_1()
+                        .border_color(colors.glass_border_strong)
+                        .shadow(colors.pill_shadows())
+                        .text_color(colors.text_primary)
+                        .font_weight(gpui::FontWeight::MEDIUM)
                 })
-                .text_color(if active {
-                    colors.text_primary
-                } else {
-                    colors.text_muted
+                .when(!active, |d| {
+                    d.bg(gpui::transparent_black())
+                        .border_1()
+                        .border_color(gpui::transparent_black())
+                        .text_color(colors.text_muted)
+                        .hover(|s| s.bg(colors.row_hover_bg).text_color(colors.text_primary))
                 })
-                .hover(|s| s.bg(colors.row_hover_bg).text_color(colors.text_primary))
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -2111,7 +2300,7 @@ impl WorkspaceView {
                     }
                     cx.notify();
                 }))
-                .child(icon)
+                .child(self.render_sf_icon(symbol, icon_tint, 15.0, "•"))
                 .child(
                     div()
                         .flex_1()
@@ -2128,7 +2317,8 @@ impl WorkspaceView {
             .map(|(i, p)| {
                 let label = crate::model::entry::display_dir_title(&p);
                 let active = p == active_dir;
-                render_item(format!("fav-{i}"), "📁", label, p, active, false, cx)
+                let (sym, tint) = Self::sidebar_symbol_for_path(&p, colors);
+                render_item(format!("fav-{i}"), sym, tint, label, p, active, false, cx)
             })
             .collect();
 
@@ -2138,9 +2328,15 @@ impl WorkspaceView {
             .enumerate()
             .map(|(i, v)| {
                 let active = v.path == active_dir;
+                let sym = if v.name == "Macintosh HD" {
+                    "internaldrive.fill"
+                } else {
+                    "externaldrive.fill"
+                };
                 render_item(
                     format!("vol-{i}"),
-                    "💾",
+                    sym,
+                    colors.icon_muted_rgb,
                     v.name.clone(),
                     v.path.clone(),
                     active,
@@ -2151,25 +2347,28 @@ impl WorkspaceView {
             .collect();
 
         div()
-            .w(px(200.0))
+            .w(px(208.0))
             .h_full()
             .flex()
             .flex_col()
             .gap_3()
-            .p_2()
+            .p_2p5()
+            .rounded(px(14.0))
             .bg(colors.sidebar_bg)
-            .border_r_1()
-            .border_color(colors.border)
+            .border_1()
+            .border_color(colors.glass_border)
+            .shadow(colors.panel_shadows())
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_0p5()
+                    .gap_1()
                     .child(
                         div()
-                            .px_2()
-                            .pb_1()
+                            .px_2p5()
+                            .pb_0p5()
                             .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(colors.text_muted)
                             .child("常用位置"),
                     )
@@ -2179,15 +2378,16 @@ impl WorkspaceView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_0p5()
-                    .pt_2()
+                    .gap_1()
+                    .pt_2p5()
                     .border_t_1()
                     .border_color(colors.border)
                     .child(
                         div()
-                            .px_2()
-                            .pb_1()
+                            .px_2p5()
+                            .pb_0p5()
                             .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(colors.text_muted)
                             .child("位置与磁盘"),
                     )
@@ -2196,7 +2396,8 @@ impl WorkspaceView {
                         let active = tpath == active_dir;
                         d.child(render_item(
                             "sidebar-trash".into(),
-                            "🗑",
+                            "trash.fill",
+                            0xf87171,
                             "废纸篓".into(),
                             tpath,
                             active,
@@ -2212,19 +2413,72 @@ impl WorkspaceView {
         entry: &FileEntry,
         size_px: f32,
         prefer_thumbnail: bool,
+        colors: ThemeColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let icon_tier = if size_px >= 36.0 {
+            IconSize::Large
+        } else {
+            IconSize::Small
+        };
+
+        let wrap_symlink = |base: AnyElement| -> AnyElement {
+            if !entry.is_symlink {
+                return base;
+            }
+            let badge_sz = if size_px >= 36.0 { 16.0 } else { 10.0 };
+            let arrow_sz = if size_px >= 36.0 { 9.0 } else { 6.0 };
+            div()
+                .relative()
+                .w(px(size_px))
+                .h(px(size_px))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(base)
+                .child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .bottom_0()
+                        .w(px(badge_sz))
+                        .h(px(badge_sz))
+                        .rounded_full()
+                        .bg(colors.surface_bg)
+                        .border_1()
+                        .border_color(colors.glass_border_strong)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(self.render_sf_icon(
+                            "arrow.up.forward",
+                            colors.icon_primary_rgb,
+                            arrow_sz,
+                            "↗",
+                        )),
+                )
+                .into_any_element()
+        };
+
         if prefer_thumbnail && entry.is_image() {
             match self.services.icons.lookup_thumbnail(&entry.path) {
                 Some(Some(thumb)) => {
-                    return img(thumb)
-                        .w(px(size_px))
-                        .h(px(size_px))
-                        .rounded_md()
-                        .into_any_element();
+                    return wrap_symlink(
+                        div()
+                            .w(px(size_px))
+                            .h(px(size_px))
+                            .rounded(px(10.0))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(colors.glass_border_strong)
+                            .shadow(colors.pill_shadows())
+                            .child(img(thumb).w(px(size_px)).h(px(size_px)))
+                            .into_any_element(),
+                    );
                 }
                 Some(None) => {
-                    // 失败负缓存命中：不再重复读盘解码，回落普通文件图标
+                    // 失败负缓存命中：不再重复读盘解码，回落类型徽章图标
                 }
                 None if self.services.icons.begin_thumbnail_load(&entry.path) => {
                     let icons = Arc::clone(&self.services.icons);
@@ -2246,18 +2500,25 @@ impl WorkspaceView {
 
         // `.app` 图标按路径独立缓存，走后台异步加载（原子去重 + 失败负缓存）避免浏览 `/Applications` 时阻塞主线程
         if IconCache::is_app_bundle(&entry.path, entry.is_dir) {
-            match self.services.icons.lookup_icon(&entry.path, entry.is_dir) {
+            match self
+                .services
+                .icons
+                .lookup_icon(&entry.path, entry.is_dir, icon_tier)
+            {
                 Some(Some(icon)) => {
-                    return img(icon)
-                        .w(px(size_px))
-                        .h(px(size_px))
-                        .into_any_element();
+                    return wrap_symlink(
+                        img(icon)
+                            .w(px(size_px))
+                            .h(px(size_px))
+                            .flex_shrink_0()
+                            .into_any_element(),
+                    );
                 }
                 Some(None) => {}
                 None if self
                     .services
                     .icons
-                    .begin_icon_load(&entry.path, entry.is_dir) =>
+                    .begin_icon_load(&entry.path, entry.is_dir, icon_tier) =>
                 {
                     let icons = Arc::clone(&self.services.icons);
                     let path = entry.path.clone();
@@ -2265,7 +2526,7 @@ impl WorkspaceView {
                     cx.spawn(async move |this, cx| {
                         let loaded = cx
                             .background_executor()
-                            .spawn(async move { icons.finish_icon_load(&path, is_dir) })
+                            .spawn(async move { icons.finish_icon_load(&path, is_dir, icon_tier) })
                             .await;
                         if loaded {
                             let _ = this.update(cx, |_, cx| cx.notify());
@@ -2275,34 +2536,124 @@ impl WorkspaceView {
                 }
                 None => {}
             }
-            return div()
-                .w(px(size_px))
-                .h(px(size_px))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child("⌘")
-                .into_any_element();
+            return wrap_symlink(
+                div()
+                    .w(px(size_px))
+                    .h(px(size_px))
+                    .rounded(px(size_px * 0.22))
+                    .bg(colors.file_card_bg)
+                    .border_1()
+                    .border_color(colors.file_card_border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(self.render_sf_icon(
+                        "app.fill",
+                        colors.accent_rgb,
+                        size_px * 0.56,
+                        "⌘",
+                    ))
+                    .into_any_element(),
+            );
         }
 
+        // 常见文件类型使用液态玻璃分类卡片 + 彩色 SF Symbol / 扩展名微徽章，彻底解决白纸撞脸问题
+        if !entry.is_dir
+            && let Some(ext) = entry.path.extension().and_then(|e| e.to_str())
+            && let Some(badge) = classify_file_badge(ext)
+        {
+            let accent = rgb(badge.accent_rgb);
+            let card = if size_px >= 36.0 {
+                // 网格大卡片：液态玻璃折角文档造型 + 居中彩色 SF Symbol + 底部高对比扩展名胶囊
+                div()
+                    .w(px(size_px * 0.88))
+                    .h(px(size_px))
+                    .rounded(px(11.0))
+                    .bg(colors.file_card_bg)
+                    .border_1()
+                    .border_color(colors.file_card_border)
+                    .shadow(colors.pill_shadows())
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_between()
+                    .py_1p5()
+                    .px_1()
+                    .child(
+                        div()
+                            .w(px(22.0))
+                            .h(px(3.0))
+                            .rounded_full()
+                            .bg(accent.opacity(0.85)),
+                    )
+                    .child(self.render_sf_icon(badge.symbol, badge.accent_rgb, 24.0, "•"))
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded_full()
+                            .bg(accent)
+                            .text_color(rgb(0xffffff))
+                            .text_size(px(9.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(badge.tag),
+                    )
+                    .into_any_element()
+            } else {
+                // 列表紧凑徽章：通透彩色玻璃方盾 + 锐利 SF Symbol（避免小尺寸文字挤压）
+                div()
+                    .w(px(size_px))
+                    .h(px(size_px))
+                    .flex_shrink_0()
+                    .rounded(px(6.0))
+                    .bg(accent.opacity(if colors.is_dark { 0.22 } else { 0.14 }))
+                    .border_1()
+                    .border_color(accent.opacity(0.45))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(self.render_sf_icon(
+                        badge.symbol,
+                        badge.accent_rgb,
+                        size_px * 0.62,
+                        "•",
+                    ))
+                    .into_any_element()
+            };
+            return wrap_symlink(card);
+        }
+
+        // 目录（含系统特殊目录徽章）与专有格式回退至 macOS 原生高清双档图标
         if let Some(icon) = self
             .services
             .icons
-            .icon_for_path_sync(&entry.path, entry.is_dir)
+            .icon_for_path_sync(&entry.path, entry.is_dir, icon_tier)
         {
-            img(icon)
-                .w(px(size_px))
-                .h(px(size_px))
-                .into_any_element()
+            wrap_symlink(
+                img(icon)
+                    .w(px(size_px))
+                    .h(px(size_px))
+                    .flex_shrink_0()
+                    .into_any_element(),
+            )
         } else {
-            div()
-                .w(px(size_px))
-                .h(px(size_px))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(if entry.is_dir { "📁" } else { "📄" })
-                .into_any_element()
+            let sym = if entry.is_dir { "folder.fill" } else { "doc.fill" };
+            let tint = if entry.is_dir {
+                colors.accent_rgb
+            } else {
+                colors.icon_muted_rgb
+            };
+            wrap_symlink(
+                div()
+                    .w(px(size_px))
+                    .h(px(size_px))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(self.render_sf_icon(sym, tint, size_px * 0.72, "•"))
+                    .into_any_element(),
+            )
         }
     }
 
@@ -2348,13 +2699,13 @@ impl WorkspaceView {
                 div()
                     .flex()
                     .items_center()
-                    .h(px(28.0))
-                    .px_3()
+                    .h(px(32.0))
+                    .px_4()
                     .gap_2()
-                    .bg(colors.toolbar_bg)
                     .border_b_1()
                     .border_color(colors.border)
                     .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(colors.text_muted)
                     .child(
                         div()
@@ -2413,7 +2764,7 @@ impl WorkspaceView {
                             let is_selected = this.tab_bar.active().selected.contains(&path);
                             let is_cut = cut_paths.contains(&path);
                             let is_renaming = this.renaming_path.as_ref() == Some(&path);
-                            let icon_el = this.render_file_icon(&entry, 18.0, false, cx);
+                            let icon_el = this.render_file_icon(&entry, 22.0, false, colors, cx);
 
                             let drag_paths = if is_selected {
                                 Arc::clone(&shared_selected)
@@ -2430,13 +2781,6 @@ impl WorkspaceView {
                                 label: SharedString::from(drag_label),
                             };
 
-                            let row_bg = if is_selected {
-                                colors.selection_bg
-                            } else if idx % 2 == 1 {
-                                colors.row_alt_bg
-                            } else {
-                                colors.window_bg
-                            };
                             let text_col = if is_selected {
                                 colors.selection_text
                             } else {
@@ -2460,31 +2804,106 @@ impl WorkspaceView {
                             let mut row = div()
                                 .id(("row", idx))
                                 .w_full()
-                                .flex()
-                                .items_center()
-                                .h(px(30.0))
-                                .px_3()
-                                .gap_2()
-                                .bg(row_bg)
-                                .text_xs()
-                                .text_color(text_col)
-                                .when(is_cut, |d| d.opacity(0.45))
-                                .when(!is_selected, |d| {
-                                    d.hover(|s| s.bg(colors.row_hover_bg))
-                                })
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                                        this.handle_entry_left_click(
+                                .px_1p5()
+                                .py(px(1.5))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .h(px(31.0))
+                                        .px_2p5()
+                                        .gap_2p5()
+                                        .rounded(px(8.0))
+                                        .when(is_selected, |d| {
+                                            d.bg(colors.selection_gradient())
+                                                .shadow(colors.pill_shadows())
+                                        })
+                                        .when(!is_selected, |d| {
+                                            d.bg(if idx % 2 == 1 {
+                                                colors.row_alt_bg
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .hover(|s| s.bg(colors.row_hover_bg))
+                                        })
+                                        .text_xs()
+                                        .text_color(text_col)
+                                        .when(is_cut, |d| d.opacity(0.45))
+                                        .cursor_pointer()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2p5()
+                                                .overflow_hidden()
+                                                .child(icon_el)
+                                                .child(if is_renaming {
+                                                    div()
+                                                        .flex_1()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_md()
+                                                        .bg(colors.surface_bg)
+                                                        .border_1()
+                                                        .border_color(colors.accent)
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .child(this.rename_input.clone())
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .flex_1()
+                                                        .overflow_hidden()
+                                                        .text_ellipsis()
+                                                        .whitespace_nowrap()
+                                                        .child(entry.name.clone())
+                                                        .into_any_element()
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(90.0))
+                                                .text_right()
+                                                .text_color(muted_col)
+                                                .child(format_size(entry.size, entry.is_dir)),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(150.0))
+                                                .text_right()
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .whitespace_nowrap()
+                                                .text_color(muted_col)
+                                                .child(if is_search {
+                                                    parent_label
+                                                } else {
+                                                    format_time(entry.modified)
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(100.0))
+                                                .text_right()
+                                                .text_color(muted_col)
+                                                .child(entry.kind_label()),
+                                        ),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, ev: &ClickEvent, window, cx| {
+                                        this.handle_entry_click(
                                             idx,
                                             p_click.clone(),
                                             ev,
                                             window,
                                             cx,
                                         );
-                                    }),
-                                )
+                                    },
+                                ))
                                 .on_mouse_down(
                                     MouseButton::Right,
                                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -2506,7 +2925,9 @@ impl WorkspaceView {
                             if browsable {
                                 row = row
                                     .drag_over::<DraggedFiles>(move |style, _, _, _| {
-                                        style.bg(colors.accent).text_color(colors.accent_fg)
+                                        style
+                                            .rounded(px(8.0))
+                                            .bg(colors.accent.opacity(0.28))
                                     })
                                     .on_drop(cx.listener(
                                         move |this, drag: &DraggedFiles, window, cx| {
@@ -2524,64 +2945,6 @@ impl WorkspaceView {
                                         },
                                     ));
                             }
-
-                            row = row
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .overflow_hidden()
-                                        .child(icon_el)
-                                        .child(if is_renaming {
-                                            div()
-                                                .flex_1()
-                                                .px_1()
-                                                .rounded_sm()
-                                                .bg(colors.surface_bg)
-                                                .border_1()
-                                                .border_color(colors.accent)
-                                                .child(this.rename_input.clone())
-                                                .into_any_element()
-                                        } else {
-                                            div()
-                                                .flex_1()
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .whitespace_nowrap()
-                                                .child(entry.name.clone())
-                                                .into_any_element()
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(90.0))
-                                        .text_right()
-                                        .text_color(muted_col)
-                                        .child(format_size(entry.size, entry.is_dir)),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(150.0))
-                                        .text_right()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .whitespace_nowrap()
-                                        .text_color(muted_col)
-                                        .child(if is_search {
-                                            parent_label
-                                        } else {
-                                            format_time(entry.modified)
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(100.0))
-                                        .text_right()
-                                        .text_color(muted_col)
-                                        .child(entry.kind_label()),
-                                );
 
                             rows.push(row);
                         }
@@ -2647,7 +3010,7 @@ impl WorkspaceView {
                         let is_selected = this.tab_bar.active().selected.contains(&path);
                         let is_cut = cut_paths.contains(&path);
                         let is_renaming = this.renaming_path.as_ref() == Some(&path);
-                        let icon_el = this.render_file_icon(entry, 56.0, true, cx);
+                        let icon_el = this.render_file_icon(entry, 58.0, true, colors, cx);
 
                         let drag_paths = if is_selected {
                             Arc::clone(&shared_selected)
@@ -2670,42 +3033,38 @@ impl WorkspaceView {
 
                         let mut cell = div()
                             .id(("grid-cell", idx))
-                            .w(px(116.0))
-                            .h(px(114.0))
+                            .w(px(118.0))
+                            .h(px(116.0))
                             .p_2()
                             .flex()
                             .flex_col()
                             .items_center()
                             .justify_center()
-                            .gap_1p5()
-                            .rounded_lg()
-                            .bg(if is_selected {
-                                colors.selection_bg
-                            } else {
-                                gpui::transparent_black()
+                            .gap_2()
+                            .rounded(px(12.0))
+                            .when(is_selected, |d| {
+                                d.bg(colors.selection_gradient())
+                                    .shadow(colors.pill_shadows())
+                                    .text_color(colors.selection_text)
                             })
-                            .text_color(if is_selected {
-                                colors.selection_text
-                            } else {
-                                colors.text_primary
+                            .when(!is_selected, |d| {
+                                d.bg(gpui::transparent_black())
+                                    .text_color(colors.text_primary)
+                                    .hover(|s| s.bg(colors.row_hover_bg))
                             })
                             .when(is_cut, |d| d.opacity(0.45))
-                            .when(!is_selected, |d| {
-                                d.hover(|s| s.bg(colors.row_hover_bg))
-                            })
                             .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                                    this.handle_entry_left_click(
+                            .on_click(cx.listener(
+                                move |this, ev: &ClickEvent, window, cx| {
+                                    this.handle_entry_click(
                                         idx,
                                         p_click.clone(),
                                         ev,
                                         window,
                                         cx,
                                     );
-                                }),
-                            )
+                                },
+                            ))
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -2751,10 +3110,13 @@ impl WorkspaceView {
                                 div()
                                     .w_full()
                                     .px_1()
-                                    .rounded_sm()
+                                    .rounded_md()
                                     .bg(colors.surface_bg)
                                     .border_1()
                                     .border_color(colors.accent)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
                                     .text_xs()
                                     .child(this.rename_input.clone())
                                     .into_any_element()
@@ -2774,6 +3136,7 @@ impl WorkspaceView {
 
                     rows.push(
                         div()
+                            .w_full()
                             .flex()
                             .items_center()
                             .gap_2()
@@ -2810,11 +3173,8 @@ impl WorkspaceView {
             .flex()
             .items_center()
             .justify_between()
-            .h(px(26.0))
-            .px_3()
-            .bg(colors.sidebar_bg)
-            .border_t_1()
-            .border_color(colors.border)
+            .h(px(28.0))
+            .px_4()
             .text_xs()
             .text_color(colors.text_muted)
             .child(if let Some((msg, is_err, _)) = &self.toast {
@@ -2879,7 +3239,7 @@ impl Render for WorkspaceView {
                 .justify_between()
                 .px_3()
                 .py_1p5()
-                .bg(colors.sidebar_bg)
+                .bg(colors.control_bg)
                 .border_b_1()
                 .border_color(colors.border)
                 .text_xs()
@@ -3000,6 +3360,9 @@ impl Render for WorkspaceView {
                 div()
                     .flex_1()
                     .flex()
+                    .gap_2p5()
+                    .px_2p5()
+                    .pb_1()
                     .overflow_hidden()
                     .when(self.sidebar_visible, |d| {
                         d.child(self.render_sidebar(colors, cx))
@@ -3009,6 +3372,11 @@ impl Render for WorkspaceView {
                             .flex_1()
                             .flex()
                             .flex_col()
+                            .rounded(px(14.0))
+                            .bg(colors.content_bg)
+                            .border_1()
+                            .border_color(colors.glass_border)
+                            .shadow(colors.panel_shadows())
                             .overflow_hidden()
                             .when_some(search_banner, |d, b| d.child(b))
                             .child(main_content),

@@ -5,7 +5,7 @@ use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-pub use icons::IconCache;
+pub use icons::{IconCache, IconSize, classify_file_badge};
 pub use pasteboard::{ClipboardIntent, FileClipboard};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
