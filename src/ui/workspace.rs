@@ -501,8 +501,9 @@ impl WorkspaceView {
                     }
 
                     if need_refresh {
-                        this.refresh_directory_entries(cx);
-                    } else if changed {
+                        this.refresh_after_mutation(cx);
+                    }
+                    if changed {
                         cx.notify();
                     }
                 });
@@ -946,10 +947,12 @@ impl WorkspaceView {
         idx: usize,
         path: PathBuf,
         ev: &MouseDownEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.renaming_path = None;
         self.editing_path = false;
+        window.focus(&self.focus_handle, cx);
         if !self.tab_bar.active().selected.contains(&path) {
             self.select_index(idx, false, false, cx);
         }
@@ -1557,7 +1560,8 @@ impl WorkspaceView {
                     )
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            window.focus(&this.focus_handle, cx);
                             this.context_menu = Some(ContextMenuState::Tab {
                                 tab_id: id,
                                 position: ev.position,
@@ -2482,8 +2486,14 @@ impl WorkspaceView {
                                 )
                                 .on_mouse_down(
                                     MouseButton::Right,
-                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                        this.handle_entry_right_click(idx, p_rclick.clone(), ev, cx);
+                                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                        this.handle_entry_right_click(
+                                            idx,
+                                            p_rclick.clone(),
+                                            ev,
+                                            window,
+                                            cx,
+                                        );
                                     }),
                                 )
                                 .on_drag(drag_payload, |drag, _, _, cx| {
@@ -2697,8 +2707,14 @@ impl WorkspaceView {
                             )
                             .on_mouse_down(
                                 MouseButton::Right,
-                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                    this.handle_entry_right_click(idx, p_rclick.clone(), ev, cx);
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    this.handle_entry_right_click(
+                                        idx,
+                                        p_rclick.clone(),
+                                        ev,
+                                        window,
+                                        cx,
+                                    );
                                 }),
                             )
                             .on_drag(drag_payload, |drag, _, _, cx| {
@@ -2821,8 +2837,10 @@ impl WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 冲突确认或永久删除弹窗打开时收回焦点，防止隐藏在背后的 TextInput 继续吞掉按键
-        if (!self.conflict_queue.is_empty() || self.confirm_perm_delete.is_some())
+        // 右键菜单、冲突确认或永久删除弹窗打开时收回焦点，防止隐藏在背后的 TextInput 抢占 Esc 或打字
+        if (self.context_menu.is_some()
+            || !self.conflict_queue.is_empty()
+            || self.confirm_perm_delete.is_some())
             && !self.focus_handle.is_focused(window)
         {
             window.focus(&self.focus_handle, cx);
