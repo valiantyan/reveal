@@ -1010,6 +1010,9 @@ impl WorkspaceView {
             return;
         };
         match rename_entry(&from, &new_name) {
+            Ok(to) if to == from => {
+                // 名称未发生变化，直接结束编辑，避免对大目录误触发全局索引删除与子树重扫
+            }
             Ok(to) => {
                 // 索引子树更新在后台完成后再刷新搜索结果，避免全局搜索 Tab 刷新竞态与跨 Tab 错刷
                 let index = Arc::clone(&self.services.index);

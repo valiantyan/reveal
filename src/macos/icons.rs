@@ -125,77 +125,63 @@ fn decode_thumbnail(path: &Path, max_dim: u32) -> Option<RenderImage> {
 
 #[cfg(target_os = "macos")]
 fn load_macos_icon_render_image(path: &Path, size_px: u32) -> Option<RenderImage> {
+    use objc2::AnyThread;
     use objc2::rc::autoreleasepool;
-    use objc2_app_kit::{NSBitmapImageRep, NSWorkspace};
+    use objc2_app_kit::{
+        NSBitmapImageRep, NSCompositingOperation, NSCalibratedRGBColorSpace, NSGraphicsContext,
+        NSWorkspace,
+    };
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
-    // 包裹 autoreleasepool，确保后台线程池提取图标时 Objective-C 临时对象及时释放不泄漏
+    // 包裹 autoreleasepool 并直接渲染到目标尺寸的 NSBitmapImageRep，
+    // 彻底避免 TIFFRepresentation() 序列化 ~24MB 多分辨率 TIFF 与 CPU 缩放
     autoreleasepool(|_| {
         let path_str = path.to_str()?;
         let ns_path = NSString::from_str(path_str);
         let workspace = NSWorkspace::sharedWorkspace();
         let image = workspace.iconForFile(&ns_path);
-        let target_size = NSSize::new(size_px as f64, size_px as f64);
-        image.setSize(target_size);
+        let dim = size_px as usize;
+        let row_bytes = dim * 4;
 
-        // 优先取最匹配目标尺寸的位图表示，避免 TIFFRepresentation() 序列化全套 1024×1024 多分辨率 (~24MB)
-        let rect = NSRect::new(NSPoint::new(0.0, 0.0), target_size);
-        let rep = unsafe { image.bestRepresentationForRect_context_hints(rect, None, None) }
-            .and_then(|r| r.downcast::<NSBitmapImageRep>().ok())
-            .or_else(|| {
-                let tiff_data = image.TIFFRepresentation()?;
-                NSBitmapImageRep::imageRepWithData(&tiff_data)
-            })?;
+        let rep = unsafe {
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(),
+                std::ptr::null_mut(),
+                dim as isize,
+                dim as isize,
+                8,
+                4,
+                true,
+                false,
+                NSCalibratedRGBColorSpace,
+                row_bytes as isize,
+                32,
+            )
+        }?;
 
-        // 直接从 NSBitmapImageRep 读取原始交错像素缓冲，免去无意义的 PNG 压缩/解压往返
-        if rep.isPlanar() {
+        let ctx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
+        NSGraphicsContext::saveGraphicsState_class();
+        NSGraphicsContext::setCurrentContext(Some(&ctx));
+        let dst = NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(size_px as f64, size_px as f64),
+        );
+        let zero = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
+        image.drawInRect_fromRect_operation_fraction(dst, zero, NSCompositingOperation::Copy, 1.0);
+        ctx.flushGraphics();
+        NSGraphicsContext::restoreGraphicsState_class();
+
+        let ptr = rep.bitmapData();
+        if ptr.is_null() {
             return None;
         }
-        let w = rep.pixelsWide();
-        let h = rep.pixelsHigh();
-        let spp = rep.samplesPerPixel();
-        let bpp = rep.bitsPerSample();
-        let row_bytes = rep.bytesPerRow();
-        let ptr = rep.bitmapData();
-
-        if w > 0 && h > 0 && bpp == 8 && (spp == 4 || spp == 3) && !ptr.is_null() {
-            let w = w as usize;
-            let h = h as usize;
-            let spp = spp as usize;
-            let row_bytes = row_bytes as usize;
-            let min_row_bytes = w.checked_mul(spp)?;
-            let total_bytes = row_bytes.checked_mul(h)?;
-            if row_bytes < min_row_bytes {
-                return None;
-            }
-            let raw = unsafe { std::slice::from_raw_parts(ptr, total_bytes) };
-            let mut rgba = Vec::with_capacity(w * h * 4);
-            for y in 0..h {
-                let row = &raw[y * row_bytes..y * row_bytes + w * spp];
-                if spp == 4 {
-                    rgba.extend_from_slice(row);
-                } else {
-                    for rgb in row.as_chunks::<3>().0 {
-                        rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
-                    }
-                }
-            }
-            if let Some(buf) = RgbaImage::from_raw(w as u32, h as u32, rgba) {
-                let resized = if buf.width() == size_px && buf.height() == size_px {
-                    buf
-                } else {
-                    image::imageops::resize(
-                        &buf,
-                        size_px,
-                        size_px,
-                        image::imageops::FilterType::Triangle,
-                    )
-                };
-                return Some(rgba_to_gpui_render_image(resized));
-            }
+        let mut bgra = unsafe { std::slice::from_raw_parts(ptr, row_bytes * dim) }.to_vec();
+        // NSBitmapImageRep 默认存储预乘 alpha 的 RGBA，用 GPUI 内置函数反预乘并转为 BGRA
+        for px in bgra.as_chunks_mut::<4>().0 {
+            gpui::swap_rgba_pa_to_bgra(px);
         }
-
-        None
+        let buf = RgbaImage::from_raw(size_px, size_px, bgra)?;
+        Some(RenderImage::new(smallvec![Frame::new(buf)]))
     })
 }
 
