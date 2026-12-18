@@ -47,7 +47,7 @@ pub fn validate_entry_name(name: &str) -> Result<String> {
 pub fn create_unique_folder(parent: &Path, base_name: &str) -> Result<PathBuf> {
     let mut candidate = parent.join(base_name);
     let mut n = 2usize;
-    while candidate.exists() {
+    while std::fs::symlink_metadata(&candidate).is_ok() {
         candidate = parent.join(format!("{base_name} {n}"));
         n += 1;
     }
@@ -66,7 +66,7 @@ pub fn rename_entry(from: &Path, new_name: &str) -> Result<PathBuf> {
         return Ok(to);
     }
 
-    if to.exists() {
+    if std::fs::symlink_metadata(&to).is_ok() {
         // 允许 APFS 大小写不敏感卷上仅修改大小写的重命名（同一 inode）
         let same_inode = match (std::fs::symlink_metadata(from), std::fs::symlink_metadata(&to)) {
             (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
@@ -138,5 +138,12 @@ mod tests {
 
         delete_permanently(&[renamed.clone(), created2, f_upper]).unwrap();
         assert!(!renamed.exists());
+
+        // 失效软链接不得被静默覆盖，也不应导致 create_unique_folder 报错
+        let broken = dir.path().join("新建文件夹");
+        std::os::unix::fs::symlink(dir.path().join("nonexistent-target"), &broken).unwrap();
+        let unique = create_unique_folder(dir.path(), "新建文件夹").unwrap();
+        assert_eq!(unique.file_name().unwrap(), "新建文件夹 2");
+        assert!(rename_entry(&unique, "新建文件夹").is_err());
     }
 }

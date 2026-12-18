@@ -86,9 +86,20 @@ impl FileClipboard {
         let mut guard = self.internal.lock();
         if matches!(guard.as_ref(), Some(c) if c.intent == ClipboardIntent::Cut) {
             *guard = None;
+            drop(guard);
+            clear_system_pasteboard();
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+fn clear_system_pasteboard() {
+    use objc2_app_kit::NSPasteboard;
+    NSPasteboard::generalPasteboard().clearContents();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clear_system_pasteboard() {}
 
 #[cfg(target_os = "macos")]
 fn pasteboard_change_count() -> isize {

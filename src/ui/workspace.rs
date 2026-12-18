@@ -384,10 +384,12 @@ impl WorkspaceView {
         let index = Arc::clone(&self.services.index);
 
         cx.spawn(async move |this, cx| {
+            let mut tick: u32 = 0;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(120))
                     .await;
+                tick = tick.wrapping_add(1);
 
                 let mut dirty_dirs = HashSet::new();
                 while let Ok(dir) = watcher_rx.try_recv() {
@@ -400,9 +402,26 @@ impl WorkspaceView {
                 }
 
                 let next_status = index.status();
+                // 每 ~2.4 秒后台刷新一次 /Volumes，支持外接磁盘和 .dmg 热插拔
+                let next_volumes = if tick.is_multiple_of(20) {
+                    Some(
+                        cx.background_executor()
+                            .spawn(async { list_mounted_volumes() })
+                            .await,
+                    )
+                } else {
+                    None
+                };
 
                 let keep_going = this.update(cx, |this, cx| {
                     let mut changed = false;
+
+                    if let Some(vols) = next_volumes
+                        && vols != this.volumes
+                    {
+                        this.volumes = vols;
+                        changed = true;
+                    }
 
                     if let Some((_, _, set_at)) = &this.toast
                         && set_at.elapsed() >= Duration::from_secs(4)
@@ -523,9 +542,22 @@ impl WorkspaceView {
                 }
             }
             if let Some(renaming) = &self.renaming_path
-                && !renaming.exists()
+                && std::fs::symlink_metadata(renaming).is_err()
             {
                 self.renaming_path = None;
+            }
+            let len = self.entries.len();
+            let tab = self.tab_bar.active_mut();
+            if len == 0 {
+                tab.focus_index = None;
+                tab.anchor_index = None;
+            } else {
+                if let Some(f) = tab.focus_index {
+                    tab.focus_index = Some(f.min(len - 1));
+                }
+                if let Some(a) = tab.anchor_index {
+                    tab.anchor_index = Some(a.min(len - 1));
+                }
             }
             cx.notify();
         }
@@ -564,9 +596,15 @@ impl WorkspaceView {
                 cx.notify();
             }
             TabKind::Search(pinned) => {
+                // 切入搜索 Tab 时先清空上一标签页条目并立刻重绘，防止扫描完成前串页误操作
+                self.entries.clear();
+                self.load_error = None;
+                self.search_results = None;
+                self.tab_bar.active_mut().clear_selection();
                 self.search_scope = pinned.scope;
                 self.search_input
                     .update(cx, |i, cx| i.set_value(pinned.query.clone(), cx));
+                cx.notify();
                 self.execute_search(pinned.query, pinned.scope, pinned.base_dir, cx);
             }
         }
@@ -616,6 +654,11 @@ impl WorkspaceView {
         }
         let scope = self.search_scope;
         let base_dir = self.tab_bar.active().current_dir().clone();
+        if let TabKind::Search(pinned) = &mut self.tab_bar.active_mut().kind {
+            pinned.query = raw.clone();
+            pinned.scope = scope;
+            self.save_session();
+        }
         self.execute_search(raw, scope, base_dir, cx);
     }
 
@@ -779,6 +822,28 @@ impl WorkspaceView {
         out
     }
 
+    fn visible_path_at(&self, idx: usize) -> Option<PathBuf> {
+        if let Some(res) = &self.search_results {
+            res.hits.get(idx).map(|h| h.entry.path.clone())
+        } else {
+            self.entries.get(idx).map(|e| e.path.clone())
+        }
+    }
+
+    fn visible_paths_in_range(&self, lo: usize, hi: usize) -> Vec<PathBuf> {
+        if let Some(res) = &self.search_results {
+            res.hits
+                .get(lo..=hi)
+                .map(|s| s.iter().map(|h| h.entry.path.clone()).collect())
+                .unwrap_or_default()
+        } else {
+            self.entries
+                .get(lo..=hi)
+                .map(|s| s.iter().map(|e| e.path.clone()).collect())
+                .unwrap_or_default()
+        }
+    }
+
     fn select_index(
         &mut self,
         idx: usize,
@@ -790,31 +855,33 @@ impl WorkspaceView {
         if idx >= total {
             return;
         }
-        let mut paths = Vec::with_capacity(total);
-        self.for_each_visible(|e| paths.push(e.path.clone()));
-        let tab = self.tab_bar.active_mut();
         if shift_range {
-            let anchor = tab.anchor_index.unwrap_or(idx);
+            let anchor = self
+                .tab_bar
+                .active()
+                .anchor_index
+                .unwrap_or(idx)
+                .min(total - 1);
             let (lo, hi) = if anchor <= idx {
                 (anchor, idx)
             } else {
                 (idx, anchor)
             };
+            let range_paths = self.visible_paths_in_range(lo, hi);
+            let tab = self.tab_bar.active_mut();
             tab.selected.clear();
-            for p in &paths[lo..=hi] {
-                tab.selected.insert(p.clone());
-            }
+            tab.selected.extend(range_paths);
             tab.focus_index = Some(idx);
-        } else if cmd_multi {
-            let target = &paths[idx];
-            if !tab.selected.remove(target) {
-                tab.selected.insert(target.clone());
+        } else if let Some(target) = self.visible_path_at(idx) {
+            let tab = self.tab_bar.active_mut();
+            if cmd_multi {
+                if !tab.selected.remove(&target) {
+                    tab.selected.insert(target);
+                }
+            } else {
+                tab.selected.clear();
+                tab.selected.insert(target);
             }
-            tab.focus_index = Some(idx);
-            tab.anchor_index = Some(idx);
-        } else {
-            tab.selected.clear();
-            tab.selected.insert(paths[idx].clone());
             tab.focus_index = Some(idx);
             tab.anchor_index = Some(idx);
         }
@@ -1421,18 +1488,20 @@ impl WorkspaceView {
                         this.save_session();
                         cx.notify();
                     }))
-                    .drag_over::<DraggedFiles>(move |style, _, _, _| {
-                        style.border_color(colors.accent).bg(colors.tab_active_bg)
+                    .when(!is_search, |d| {
+                        d.drag_over::<DraggedFiles>(move |style, _, _, _| {
+                            style.border_color(colors.accent).bg(colors.tab_active_bg)
+                        })
+                        .on_drop(cx.listener(move |this, drag: &DraggedFiles, window, cx| {
+                            let op = if window.modifiers().alt {
+                                TransferOp::Copy
+                            } else {
+                                TransferOp::Move
+                            };
+                            this.submit_transfer(op, drag.paths.as_ref().clone(), tab_dir.clone());
+                            cx.notify();
+                        }))
                     })
-                    .on_drop(cx.listener(move |this, drag: &DraggedFiles, window, cx| {
-                        let op = if window.modifiers().alt {
-                            TransferOp::Copy
-                        } else {
-                            TransferOp::Move
-                        };
-                        this.submit_transfer(op, drag.paths.as_ref().clone(), tab_dir.clone());
-                        cx.notify();
-                    }))
                     .child(if is_search {
                         "🔍"
                     } else if is_pinned {
@@ -1724,6 +1793,12 @@ impl WorkspaceView {
                                         SearchScope::Global => SearchScope::Folder,
                                         SearchScope::Folder => SearchScope::Global,
                                     };
+                                    if let TabKind::Search(pinned) =
+                                        &mut this.tab_bar.active_mut().kind
+                                    {
+                                        pinned.scope = this.search_scope;
+                                        this.save_session();
+                                    }
                                     let q = this.search_input.read(cx).value().to_string();
                                     if !q.trim().is_empty() {
                                         this.trigger_search(q, cx);

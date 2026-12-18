@@ -124,10 +124,17 @@ struct IndexData {
 }
 
 impl IndexData {
-    fn from_entries(entries: Vec<IndexedEntry>) -> Self {
-        let mut path_to_idx = HashMap::with_capacity(entries.len());
-        for (i, e) in entries.iter().enumerate() {
-            path_to_idx.insert(e.path.clone(), i);
+    fn from_entries(raw: Vec<IndexedEntry>) -> Self {
+        let mut entries = Vec::with_capacity(raw.len());
+        let mut path_to_idx = HashMap::with_capacity(raw.len());
+        for e in raw {
+            if let Some(&idx) = path_to_idx.get(&e.path) {
+                entries[idx] = e;
+            } else {
+                let idx = entries.len();
+                path_to_idx.insert(e.path.clone(), idx);
+                entries.push(e);
+            }
         }
         Self {
             entries,
@@ -232,9 +239,10 @@ impl GlobalIndex {
                         elapsed_ms: 0,
                     };
                 }
-                // 先完成全量扫描再开启 FSEvents，避免扫描完成前收到根目录事件触发重复扫描
-                this.rebuild_blocking();
-                this.start_fs_watcher();
+                // 先完成全量扫描再开启 FSEvents；若被新配置重建取代则由新任务负责启动监听
+                if this.rebuild_blocking() {
+                    this.start_fs_watcher();
+                }
             })
             .ok();
     }
@@ -500,6 +508,18 @@ pub fn scan_roots(roots: &[PathBuf], excluded: &[String]) -> Vec<IndexedEntry> {
     scan_roots_cancellable(roots, excluded, &dummy_gen, 1).unwrap_or_default()
 }
 
+fn normalize_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut sorted = roots.to_vec();
+    sorted.sort_by_key(|p| p.components().count());
+    let mut deduped: Vec<PathBuf> = Vec::with_capacity(sorted.len());
+    for root in sorted {
+        if !deduped.iter().any(|existing| root == *existing || root.starts_with(existing)) {
+            deduped.push(root);
+        }
+    }
+    deduped
+}
+
 fn scan_roots_cancellable(
     roots: &[PathBuf],
     excluded: &[String],
@@ -509,12 +529,12 @@ fn scan_roots_cancellable(
     let mut results = Vec::with_capacity(16_384);
     let excluded_arc = Arc::new(excluded.to_vec());
 
-    for root in roots {
+    for root in normalize_roots(roots) {
         if !root.exists() {
             continue;
         }
         let ex = Arc::clone(&excluded_arc);
-        let walker = WalkDir::new(root)
+        let walker = WalkDir::new(&root)
             .skip_hidden(false)
             .follow_links(false)
             .process_read_dir(move |_depth, _path, _state, children| {
@@ -531,7 +551,7 @@ fn scan_roots_cancellable(
                 return None;
             }
             let path = entry.path();
-            if path == *root || is_excluded(&path, &excluded_arc) {
+            if path == root || is_excluded(&path, &excluded_arc) {
                 continue;
             }
             let is_dir = entry.file_type().is_dir();
@@ -648,6 +668,22 @@ mod tests {
         std::fs::write(&outside, "outside").unwrap();
         index.upsert_path(&outside);
         assert_eq!(index.entry_count(), before);
+
+        // 父子重叠根路径去重：不会写入重复条目，删除后无幽灵残留
+        let overlap_index = GlobalIndex::new(
+            vec![root.clone(), root.join("src")],
+            vec!["node_modules".into()],
+            dir.path().join("cache/overlap.bin"),
+        );
+        overlap_index.rebuild_blocking();
+        assert_eq!(
+            overlap_index.search(&SearchQuery::parse("main.rs"), 10, &cancel).hits.len(),
+            1
+        );
+        overlap_index.remove_path(&root.join("src/main.rs"));
+        assert!(
+            overlap_index.search(&SearchQuery::parse("main.rs"), 10, &cancel).hits.is_empty()
+        );
     }
 
     #[test]

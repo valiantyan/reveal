@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 pub use icons::IconCache;
 pub use pasteboard::{ClipboardIntent, FileClipboard};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeInfo {
     pub name: String,
     pub path: PathBuf,
