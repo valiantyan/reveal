@@ -202,8 +202,17 @@ impl GlobalIndex {
     pub fn update_config(self: &Arc<Self>, roots: Vec<PathBuf>, excluded: Vec<String>) {
         *self.roots.write() = roots;
         *self.excluded.write() = excluded;
-        self.spawn_background_rebuild();
-        self.start_fs_watcher();
+        // 与 start() 保持一致：先停旧监听、完成新配置重建后再启动新 FSEvents 监听
+        *self._watcher_guard.lock() = None;
+        let this = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("reveal-index-reconfig".into())
+            .spawn(move || {
+                if this.rebuild_blocking() {
+                    this.start_fs_watcher();
+                }
+            })
+            .ok();
     }
 
     /// 启动加载缓存快照，随后后台并行校对并开启 macOS FSEvents 实时增量监听
@@ -240,7 +249,8 @@ impl GlobalIndex {
             .ok();
     }
 
-    pub fn rebuild_blocking(&self) {
+    /// 返回 true 表示本次扫描未被更新的代际任务取代并成功提交
+    pub fn rebuild_blocking(&self) -> bool {
         let gen_id = self.rebuild_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let started = Instant::now();
         let roots = self.roots.read().clone();
@@ -249,26 +259,31 @@ impl GlobalIndex {
         *self.status.write() = IndexStatus::Scanning;
         let Some(entries) = scan_roots_cancellable(&roots, &excluded, &self.rebuild_gen, gen_id)
         else {
-            return;
+            return false;
         };
         if self.rebuild_gen.load(Ordering::SeqCst) != gen_id {
-            return;
+            return false;
         }
         let count = entries.len();
         let _ = save_snapshot(&self.cache_path, &entries, gen_id);
         if self.rebuild_gen.load(Ordering::SeqCst) != gen_id {
-            return;
+            return false;
         }
         *self.data.write() = IndexData::from_entries(entries);
         *self.status.write() = IndexStatus::Ready {
             count,
             elapsed_ms: started.elapsed().as_millis() as u64,
         };
+        true
     }
 
     pub fn upsert_path(&self, path: &Path) {
-        // 索引根目录本身不在 entries 中，忽略根目录自身的 mtime/属性变更事件，避免整棵子树在回调线程重扫
-        if self.roots.read().iter().any(|r| r == path) {
+        // 仅收录位于已配置索引根目录之下的子路径（排除根目录自身及未索引目录）
+        let in_indexed_roots = {
+            let roots = self.roots.read();
+            roots.iter().any(|r| path != r && path.starts_with(r))
+        };
+        if !in_indexed_roots {
             return;
         }
         let excluded = self.excluded.read().clone();
@@ -626,9 +641,12 @@ mod tests {
         let by_path = index.search(&SearchQuery::parse("views/tab"), 10, &cancel);
         assert_eq!(by_path.hits.len(), 1);
 
-        // 根目录本身触发 upsert_path 不应插入根目录条目
+        // 根目录本身及未索引外部路径触发 upsert_path 均不应污染全局索引
         let before = index.entry_count();
         index.upsert_path(&root);
+        let outside = dir.path().join("outside_unindexed.txt");
+        std::fs::write(&outside, "outside").unwrap();
+        index.upsert_path(&outside);
         assert_eq!(index.entry_count(), before);
     }
 

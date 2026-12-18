@@ -600,7 +600,7 @@ impl WorkspaceView {
                                                         let _ = this.update(cx, |this, cx| {
                                                             match res {
                                                                 Ok(()) => {
-                                                                    this.reload_active_tab(cx);
+                                                                    this.refresh_after_mutation(cx);
                                                                     this.show_toast(
                                                                         "已永久删除选中项目",
                                                                         false,
@@ -608,7 +608,7 @@ impl WorkspaceView {
                                                                     );
                                                                 }
                                                                 Err(e) => {
-                                                                    this.reload_active_tab(cx);
+                                                                    this.refresh_after_mutation(cx);
                                                                     this.show_toast(
                                                                         e.to_string(),
                                                                         true,

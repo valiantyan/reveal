@@ -51,7 +51,7 @@ struct DraggedTab {
 
 #[derive(Clone)]
 struct DraggedFiles {
-    paths: Vec<PathBuf>,
+    paths: Arc<Vec<PathBuf>>,
     label: SharedString,
 }
 
@@ -137,13 +137,14 @@ impl Drop for WorkspaceView {
     fn drop(&mut self) {
         self.services.watcher.remove_window(self.window_id);
         self.services.transfers.unsubscribe(self.window_id);
-        // ⌘Q 整体退出应用时保留所有窗口会话，仅在用户单独关闭某个窗口时移除该窗口记录
+        // ⌘Q 整体退出应用时保留所有窗口会话；用户手动关窗时从内存会话表移除本窗口，
+        // 仅当仍有其他窗口存活时覆盖落盘（最后一个窗口保留磁盘会话供 Dock 重开恢复）
         if self.services.app_quitting.load(Ordering::SeqCst) {
             return;
         }
         let mut sessions = self.services.window_sessions.write();
-        if sessions.len() > 1 {
-            sessions.remove(&self.window_id);
+        sessions.remove(&self.window_id);
+        if !sessions.is_empty() {
             persist_all_sessions(&sessions);
         }
     }
@@ -259,8 +260,8 @@ impl WorkspaceView {
         subscriptions.push(cx.subscribe_in(
             &add_root_input,
             window,
-            |this, input, event: &InputEvent, _window, cx| {
-                if let InputEvent::Submit(raw) = event {
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Submit(raw) => {
                     let expanded = expand_tilde(raw.trim());
                     if expanded.is_dir() {
                         this.update_index_config(
@@ -277,14 +278,20 @@ impl WorkspaceView {
                         this.show_toast("目录不存在，请检查路径", true, cx);
                     }
                 }
+                InputEvent::Escape => {
+                    this.show_settings = false;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
+                _ => {}
             },
         ));
 
         subscriptions.push(cx.subscribe_in(
             &add_exclude_input,
             window,
-            |this, input, event: &InputEvent, _window, cx| {
-                if let InputEvent::Submit(raw) = event {
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Submit(raw) => {
                     let rule = raw.trim().to_string();
                     if !rule.is_empty() {
                         this.update_index_config(
@@ -299,6 +306,12 @@ impl WorkspaceView {
                         input.update(cx, |i, cx| i.set_value("", cx));
                     }
                 }
+                InputEvent::Escape => {
+                    this.show_settings = false;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
+                _ => {}
             },
         ));
 
@@ -691,11 +704,57 @@ impl WorkspaceView {
         window.focus(&self.focus_handle, cx);
     }
 
-    fn visible_entries(&self) -> Vec<&FileEntry> {
-        if let Some(res) = &self.search_results {
-            res.hits.iter().map(|h| &h.entry).collect()
+    /// 文件变更（重命名/删至废纸篓/永久删除）后原地刷新，保留实时搜索框内容不退回原目录
+    pub(crate) fn refresh_after_mutation(&mut self, cx: &mut Context<Self>) {
+        if self.tab_bar.active().is_search_tab() {
+            self.reload_active_tab(cx);
+        } else if self.search_results.is_some() {
+            self.refresh_directory_entries(cx);
+            let q = self.search_input.read(cx).value().to_string();
+            if !q.trim().is_empty() {
+                let base = self.tab_bar.active().current_dir().clone();
+                self.execute_search(q, self.search_scope, base, cx);
+            }
         } else {
-            self.entries.iter().collect()
+            self.refresh_directory_entries(cx);
+        }
+    }
+
+    fn visible_len(&self) -> usize {
+        if let Some(res) = &self.search_results {
+            res.hits.len()
+        } else {
+            self.entries.len()
+        }
+    }
+
+    fn visible_slice_cloned(&self, start: usize, len: usize) -> Vec<FileEntry> {
+        if let Some(res) = &self.search_results {
+            res.hits
+                .iter()
+                .skip(start)
+                .take(len)
+                .map(|h| h.entry.clone())
+                .collect()
+        } else {
+            self.entries
+                .iter()
+                .skip(start)
+                .take(len)
+                .cloned()
+                .collect()
+        }
+    }
+
+    fn for_each_visible(&self, mut f: impl FnMut(&FileEntry)) {
+        if let Some(res) = &self.search_results {
+            for h in &res.hits {
+                f(&h.entry);
+            }
+        } else {
+            for e in &self.entries {
+                f(e);
+            }
         }
     }
 
@@ -710,13 +769,14 @@ impl WorkspaceView {
     }
 
     fn selected_paths(&self) -> Vec<PathBuf> {
-        let visible = self.visible_entries();
         let selected = &self.tab_bar.active().selected;
-        visible
-            .into_iter()
-            .filter(|e| selected.contains(&e.path))
-            .map(|e| e.path.clone())
-            .collect()
+        let mut out = Vec::with_capacity(selected.len());
+        self.for_each_visible(|e| {
+            if selected.contains(&e.path) {
+                out.push(e.path.clone());
+            }
+        });
+        out
     }
 
     fn select_index(
@@ -726,14 +786,12 @@ impl WorkspaceView {
         shift_range: bool,
         cx: &mut Context<Self>,
     ) {
-        let paths: Vec<PathBuf> = self
-            .visible_entries()
-            .into_iter()
-            .map(|e| e.path.clone())
-            .collect();
-        if idx >= paths.len() {
+        let total = self.visible_len();
+        if idx >= total {
             return;
         }
+        let mut paths = Vec::with_capacity(total);
+        self.for_each_visible(|e| paths.push(e.path.clone()));
         let tab = self.tab_bar.active_mut();
         if shift_range {
             let anchor = tab.anchor_index.unwrap_or(idx);
@@ -833,7 +891,8 @@ impl WorkspaceView {
                 let is_search_view =
                     self.tab_bar.active().is_search_tab() || self.search_results.is_some();
                 if !is_search_view {
-                    self.reload_active_tab(cx);
+                    self.refresh_directory_entries(cx);
+                    self.tab_bar.active_mut().selected.clear();
                     self.tab_bar.active_mut().selected.insert(to.clone());
                 }
                 cx.spawn(async move |this, cx| {
@@ -845,7 +904,8 @@ impl WorkspaceView {
                         .await;
                     if is_search_view {
                         let _ = this.update(cx, |this, cx| {
-                            this.reload_active_tab(cx);
+                            this.refresh_after_mutation(cx);
+                            this.tab_bar.active_mut().selected.clear();
                             this.tab_bar.active_mut().selected.insert(to);
                         });
                     }
@@ -1159,7 +1219,7 @@ impl WorkspaceView {
                 .await;
             let _ = this.update(cx, |this, cx| match res {
                 Ok(()) => {
-                    this.reload_active_tab(cx);
+                    this.refresh_after_mutation(cx);
                     this.show_toast(format!("已移入废纸篓 ({n} 项)"), false, cx);
                 }
                 Err(e) => this.show_toast(e.to_string(), true, cx),
@@ -1182,17 +1242,16 @@ impl WorkspaceView {
     }
 
     fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
-        let all: HashSet<PathBuf> = self
-            .visible_entries()
-            .into_iter()
-            .map(|e| e.path.clone())
-            .collect();
+        let mut all = HashSet::with_capacity(self.visible_len());
+        self.for_each_visible(|e| {
+            all.insert(e.path.clone());
+        });
         self.tab_bar.active_mut().selected = all;
         cx.notify();
     }
 
     fn step_selection(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
-        let count = self.visible_entries().len();
+        let count = self.visible_len();
         if count == 0 {
             return;
         }
@@ -1371,7 +1430,7 @@ impl WorkspaceView {
                         } else {
                             TransferOp::Move
                         };
-                        this.submit_transfer(op, drag.paths.clone(), tab_dir.clone());
+                        this.submit_transfer(op, drag.paths.as_ref().clone(), tab_dir.clone());
                         cx.notify();
                     }))
                     .child(if is_search {
@@ -1808,8 +1867,9 @@ impl WorkspaceView {
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(|this, _, window, cx| {
                                     this.show_settings = !this.show_settings;
+                                    window.focus(&this.focus_handle, cx);
                                     cx.notify();
                                 }),
                             )
@@ -1868,7 +1928,7 @@ impl WorkspaceView {
                     } else {
                         TransferOp::Move
                     };
-                    this.submit_transfer(op, drag.paths.clone(), drop_dir.clone());
+                    this.submit_transfer(op, drag.paths.as_ref().clone(), drop_dir.clone());
                     cx.notify();
                 }))
                 .child(icon)
@@ -2067,7 +2127,7 @@ impl WorkspaceView {
     fn render_list_view(&self, colors: ThemeColors, cx: &mut Context<Self>) -> AnyElement {
         let is_search = self.search_results.is_some();
         let sort = self.tab_bar.active().sort;
-        let item_count = self.visible_entries().len();
+        let item_count = self.visible_len();
 
         let sort_header = |id: &'static str, label: &'static str, col: SortColumn| {
             let arrow = if sort.column == col {
@@ -2088,6 +2148,9 @@ impl WorkspaceView {
                         this.tab_bar.active_mut().sort.toggle_column(col);
                         let s = this.tab_bar.active().sort;
                         s.sort_entries(&mut this.entries);
+                        if let Some(res) = &mut this.search_results {
+                            res.hits.sort_by(|a, b| s.compare(&a.entry, &b.entry));
+                        }
                         cx.notify();
                     }),
                 )
@@ -2156,13 +2219,9 @@ impl WorkspaceView {
                     "file-list",
                     item_count,
                     cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                        let entries: Vec<FileEntry> = this
-                            .visible_entries()
-                            .into_iter()
-                            .skip(range.start)
-                            .take(range.end - range.start)
-                            .cloned()
-                            .collect();
+                        let entries = this.visible_slice_cloned(range.start, range.end - range.start);
+                        // 整批仅计算一次多选拖拽列表，用 Arc 共享避免大目录全选时逐行克隆 Vec<PathBuf>
+                        let shared_selected = Arc::new(this.selected_paths());
 
                         let mut rows = Vec::with_capacity(entries.len());
                         for (offset, entry) in entries.into_iter().enumerate() {
@@ -2175,9 +2234,9 @@ impl WorkspaceView {
                             let icon_el = this.render_file_icon(&entry, 18.0, false, cx);
 
                             let drag_paths = if is_selected {
-                                this.selected_paths()
+                                Arc::clone(&shared_selected)
                             } else {
-                                vec![path.clone()]
+                                Arc::new(vec![path.clone()])
                             };
                             let drag_label = if drag_paths.len() > 1 {
                                 format!("{} 个项目", drag_paths.len())
@@ -2269,7 +2328,7 @@ impl WorkspaceView {
                                             };
                                             this.submit_transfer(
                                                 op,
-                                                drag.paths.clone(),
+                                                drag.paths.as_ref().clone(),
                                                 p_drop.clone(),
                                             );
                                             cx.notify();
@@ -2353,7 +2412,7 @@ impl WorkspaceView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let count = self.visible_entries().len();
+        let count = self.visible_len();
         if count == 0 {
             return div()
                 .flex_1()
@@ -2380,13 +2439,7 @@ impl WorkspaceView {
                 // 仅按当前可见行范围切片克隆，确保大目录下网格视图保持 O(可见项) 虚拟滚动
                 let slice_start = range.start * cols;
                 let slice_len = (range.end - range.start) * cols;
-                let visible_slice: Vec<FileEntry> = this
-                    .visible_entries()
-                    .into_iter()
-                    .skip(slice_start)
-                    .take(slice_len)
-                    .cloned()
-                    .collect();
+                let visible_slice = this.visible_slice_cloned(slice_start, slice_len);
                 let mut rows = Vec::with_capacity(range.end - range.start);
 
                 for (rel_row, row_idx) in range.enumerate() {
@@ -2498,7 +2551,7 @@ impl WorkspaceView {
     }
 
     fn render_status_bar(&self, colors: ThemeColors) -> impl IntoElement {
-        let total = self.visible_entries().len();
+        let total = self.visible_len();
         let sel = self.tab_bar.active().selected.len();
         let index_text = match &self.index_status {
             IndexStatus::Idle => "索引待机".to_string(),
