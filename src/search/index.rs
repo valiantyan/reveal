@@ -9,8 +9,8 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"RVL1";
@@ -25,15 +25,18 @@ pub struct IndexedEntry {
 }
 
 impl IndexedEntry {
-    pub fn from_path_and_meta(path: PathBuf, is_dir: bool, size: u64, modified: Option<SystemTime>) -> Self {
+    pub fn from_path_and_meta(
+        path: PathBuf,
+        is_dir: bool,
+        size: u64,
+        modified: Option<SystemTime>,
+    ) -> Self {
         let full = path.to_string_lossy();
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy())
             .unwrap_or_default();
-        let name_offset = full
-            .len()
-            .saturating_sub(name.len()) as u32;
+        let name_offset = full.len().saturating_sub(name.len()) as u32;
         let modified_secs = modified
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64)
@@ -49,7 +52,10 @@ impl IndexedEntry {
 
     pub fn name_str(&self) -> &str {
         match self.path.to_str() {
-            Some(s) if (self.name_offset as usize) <= s.len() && s.is_char_boundary(self.name_offset as usize) => {
+            Some(s)
+                if (self.name_offset as usize) <= s.len()
+                    && s.is_char_boundary(self.name_offset as usize) =>
+            {
                 &s[self.name_offset as usize..]
             }
             _ => self
@@ -107,7 +113,7 @@ pub struct SearchResultSet {
 pub enum IndexStatus {
     Idle,
     LoadingCache,
-    Scanning { indexed: usize },
+    Scanning,
     Ready { count: usize, elapsed_ms: u64 },
 }
 
@@ -168,7 +174,7 @@ pub struct GlobalIndex {
     roots: Arc<RwLock<Vec<PathBuf>>>,
     excluded: Arc<RwLock<Vec<String>>>,
     cache_path: PathBuf,
-    stop_watcher: Arc<AtomicBool>,
+    rebuild_gen: AtomicU64,
     _watcher_guard: parking_lot::Mutex<Option<RecommendedWatcher>>,
 }
 
@@ -180,7 +186,7 @@ impl GlobalIndex {
             roots: Arc::new(RwLock::new(roots)),
             excluded: Arc::new(RwLock::new(excluded)),
             cache_path,
-            stop_watcher: Arc::new(AtomicBool::new(false)),
+            rebuild_gen: AtomicU64::new(0),
             _watcher_guard: parking_lot::Mutex::new(None),
         })
     }
@@ -234,15 +240,24 @@ impl GlobalIndex {
     }
 
     pub fn rebuild_blocking(&self) {
+        let gen_id = self.rebuild_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let started = Instant::now();
         let roots = self.roots.read().clone();
         let excluded = self.excluded.read().clone();
 
-        *self.status.write() = IndexStatus::Scanning { indexed: 0 };
-        let entries = scan_roots(&roots, &excluded);
+        *self.status.write() = IndexStatus::Scanning;
+        let Some(entries) = scan_roots_cancellable(&roots, &excluded, &self.rebuild_gen, gen_id)
+        else {
+            return;
+        };
+        if self.rebuild_gen.load(Ordering::SeqCst) != gen_id {
+            return;
+        }
         let count = entries.len();
-
-        let _ = save_snapshot(&self.cache_path, &entries);
+        let _ = save_snapshot(&self.cache_path, &entries, gen_id);
+        if self.rebuild_gen.load(Ordering::SeqCst) != gen_id {
+            return;
+        }
         *self.data.write() = IndexData::from_entries(entries);
         *self.status.write() = IndexStatus::Ready {
             count,
@@ -264,8 +279,20 @@ impl GlobalIndex {
                 size,
                 meta.modified().ok(),
             );
+
+            // 若为新增或改名后的非空目录，同时扫描补录其子树文件，避免整个子树从全局搜索消失
+            let is_new_dir = is_dir && !self.data.read().path_to_idx.contains_key(path);
+            let subtree = if is_new_dir {
+                scan_roots(&[path.to_path_buf()], &excluded)
+            } else {
+                Vec::new()
+            };
+
             let mut guard = self.data.write();
             guard.upsert(entry);
+            for child in subtree {
+                guard.upsert(child);
+            }
             let count = guard.entries.len();
             drop(guard);
             self.update_ready_count(count);
@@ -274,7 +301,15 @@ impl GlobalIndex {
 
     pub fn remove_path(&self, path: &Path) {
         let mut guard = self.data.write();
-        guard.remove_prefix(path);
+        let Some(&idx) = guard.path_to_idx.get(path) else {
+            return;
+        };
+        let is_dir = guard.entries[idx].is_dir;
+        if is_dir {
+            guard.remove_prefix(path);
+        } else {
+            guard.remove(path);
+        }
         let count = guard.entries.len();
         drop(guard);
         self.update_ready_count(count);
@@ -289,13 +324,13 @@ impl GlobalIndex {
 
     fn start_fs_watcher(self: &Arc<Self>) {
         let roots = self.roots.read().clone();
-        let this = Arc::clone(self);
-        let stop = Arc::clone(&self.stop_watcher);
+        // 使用 Weak 避免 watcher -> closure -> Arc<GlobalIndex> -> _watcher_guard 强引用环
+        let weak: Weak<GlobalIndex> = Arc::downgrade(self);
 
         let watcher_res = notify::recommended_watcher(move |res: notify::Result<Event>| {
-            if stop.load(Ordering::Relaxed) {
+            let Some(this) = weak.upgrade() else {
                 return;
-            }
+            };
             if let Ok(event) = res {
                 this.handle_fs_event(event);
             }
@@ -316,6 +351,9 @@ impl GlobalIndex {
         match event.kind {
             EventKind::Remove(_) => {
                 for path in event.paths {
+                    if is_excluded(&path, &excluded) {
+                        continue;
+                    }
                     self.remove_path(&path);
                 }
             }
@@ -335,10 +373,15 @@ impl GlobalIndex {
         }
     }
 
-    /// 内存毫秒级模糊匹配查询（零 Spotlight）
-    pub fn search(&self, query: &SearchQuery, limit: usize) -> SearchResultSet {
+    /// 内存毫秒级模糊匹配查询（支持取消与 Top-K 部分排序）
+    pub fn search(
+        &self,
+        query: &SearchQuery,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> SearchResultSet {
         let started = Instant::now();
-        if query.is_empty() {
+        if query.is_empty() || limit == 0 {
             return SearchResultSet {
                 hits: Vec::new(),
                 total_matched: 0,
@@ -365,6 +408,9 @@ impl GlobalIndex {
         let mut total_matched = 0usize;
 
         for (i, entry) in guard.entries.iter().enumerate() {
+            if (i & 4095) == 0 && cancel.load(Ordering::Relaxed) {
+                break;
+            }
             if !query.matches_filters(entry.is_dir, entry.ext_str(), entry.size) {
                 continue;
             }
@@ -399,7 +445,7 @@ impl GlobalIndex {
             }
         }
 
-        scored.sort_by(|a, b| {
+        let cmp = |a: &(u32, usize), b: &(u32, usize)| {
             b.0.cmp(&a.0)
                 .then_with(|| guard.entries[b.1].is_dir.cmp(&guard.entries[a.1].is_dir))
                 .then_with(|| {
@@ -408,8 +454,13 @@ impl GlobalIndex {
                         .len()
                         .cmp(&guard.entries[b.1].name_str().len())
                 })
-        });
-        scored.truncate(limit);
+        };
+
+        if scored.len() > limit {
+            scored.select_nth_unstable_by(limit, cmp);
+            scored.truncate(limit);
+        }
+        scored.sort_unstable_by(cmp);
 
         let hits = scored
             .into_iter()
@@ -428,7 +479,17 @@ impl GlobalIndex {
 }
 
 pub fn scan_roots(roots: &[PathBuf], excluded: &[String]) -> Vec<IndexedEntry> {
-    let mut results = Vec::with_capacity(32_768);
+    let dummy_gen = AtomicU64::new(1);
+    scan_roots_cancellable(roots, excluded, &dummy_gen, 1).unwrap_or_default()
+}
+
+fn scan_roots_cancellable(
+    roots: &[PathBuf],
+    excluded: &[String],
+    gen_counter: &AtomicU64,
+    expected_gen: u64,
+) -> Option<Vec<IndexedEntry>> {
+    let mut results = Vec::with_capacity(16_384);
     let excluded_arc = Arc::new(excluded.to_vec());
 
     for root in roots {
@@ -448,7 +509,10 @@ pub fn scan_roots(roots: &[PathBuf], excluded: &[String]) -> Vec<IndexedEntry> {
                 }
             });
 
-        for entry in walker.into_iter().flatten() {
+        for (step, entry) in walker.into_iter().flatten().enumerate() {
+            if (step & 2047) == 0 && gen_counter.load(Ordering::SeqCst) != expected_gen {
+                return None;
+            }
             let path = entry.path();
             if path == *root || is_excluded(&path, &excluded_arc) {
                 continue;
@@ -461,7 +525,7 @@ pub fn scan_roots(roots: &[PathBuf], excluded: &[String]) -> Vec<IndexedEntry> {
             results.push(IndexedEntry::from_path_and_meta(path, is_dir, size, modified));
         }
     }
-    results
+    Some(results)
 }
 
 pub fn is_excluded(path: &Path, excluded: &[String]) -> bool {
@@ -485,11 +549,11 @@ pub fn is_excluded(path: &Path, excluded: &[String]) -> bool {
     false
 }
 
-pub fn save_snapshot(path: &Path, entries: &[IndexedEntry]) -> Result<()> {
+pub fn save_snapshot(path: &Path, entries: &[IndexedEntry], gen_id: u64) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("bin.tmp");
+    let tmp = path.with_extension(format!("bin.{gen_id}.tmp"));
     let mut bytes = Vec::with_capacity(entries.len() * 48);
     bytes.extend_from_slice(SNAPSHOT_MAGIC);
     let body = postcard::to_stdvec(entries)?;
@@ -514,7 +578,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn global_index_scan_snapshot_incremental_and_fuzzy_search() {
+    fn global_index_scan_snapshot_incremental_and_folder_rename() {
         let dir = tempdir().unwrap();
         let root = dir.path().join("workspace");
         std::fs::create_dir_all(root.join("src/ui")).unwrap();
@@ -530,13 +594,13 @@ mod tests {
             cache_file.clone(),
         );
         index.rebuild_blocking();
+        let cancel = AtomicBool::new(false);
 
         // 排除规则生效：node_modules 不会被收录
-        let res = index.search(&SearchQuery::parse("ignored"), 50);
-        assert!(res.hits.is_empty());
+        assert!(index.search(&SearchQuery::parse("ignored"), 50, &cancel).hits.is_empty());
 
         // 模糊匹配 + 扩展名过滤命中
-        let res = index.search(&SearchQuery::parse("tab ext:rs"), 50);
+        let res = index.search(&SearchQuery::parse("tab ext:rs"), 50, &cancel);
         assert_eq!(res.hits.len(), 1);
         assert_eq!(res.hits[0].entry.name, "tab_bar.rs");
 
@@ -544,15 +608,15 @@ mod tests {
         let loaded = load_snapshot(&cache_file).unwrap();
         assert!(loaded.iter().any(|e| e.name_str() == "main.rs"));
 
-        // 增量更新：新增并删除文件
-        let dynamic = root.join("src/quick_search.rs");
-        std::fs::write(&dynamic, "// new").unwrap();
-        index.upsert_path(&dynamic);
-        assert_eq!(index.search(&SearchQuery::parse("quick_search"), 10).hits.len(), 1);
-
-        std::fs::remove_file(&dynamic).unwrap();
-        index.remove_path(&dynamic);
-        assert!(index.search(&SearchQuery::parse("quick_search"), 10).hits.is_empty());
+        // 重命名非空文件夹后，内部子文件依然可被全局搜索命中
+        let old_dir = root.join("src/ui");
+        let new_dir = root.join("src/views");
+        std::fs::rename(&old_dir, &new_dir).unwrap();
+        index.remove_path(&old_dir);
+        index.upsert_path(&new_dir);
+        let after_rename = index.search(&SearchQuery::parse("tab_bar"), 10, &cancel);
+        assert_eq!(after_rename.hits.len(), 1);
+        assert_eq!(after_rename.hits[0].entry.path, new_dir.join("tab_bar.rs"));
     }
 
     #[test]
@@ -573,7 +637,8 @@ mod tests {
         ));
         *index.data.write() = IndexData::from_entries(entries);
 
-        let res = index.search(&SearchQuery::parse("btab ext:rs"), 50);
+        let cancel = AtomicBool::new(false);
+        let res = index.search(&SearchQuery::parse("btab ext:rs"), 50, &cancel);
         assert!(!res.hits.is_empty());
         assert_eq!(res.hits[0].entry.name, "browser_tab_manager.rs");
         assert!(

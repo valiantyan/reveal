@@ -1,6 +1,6 @@
 use crate::model::FileEntry;
 use crate::search::index::{SearchHit, SearchResultSet};
-use crate::search::query::SearchQuery;
+use crate::search::query::{EntryKindFilter, SearchQuery};
 use jwalk::WalkDir;
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-/// 指定文件夹多线程实时搜索（不受全局排除列表限制，支持输入防抖取消）
+/// 指定文件夹多线程实时搜索（先做零 stat 快速过滤与模糊匹配，命中后才读取 metadata）
 pub fn search_folder(
     root: &Path,
     query: &SearchQuery,
@@ -16,7 +16,7 @@ pub fn search_folder(
     cancel: &AtomicBool,
 ) -> SearchResultSet {
     let started = Instant::now();
-    if query.is_empty() || !root.exists() {
+    if query.is_empty() || limit == 0 || !root.exists() {
         return SearchResultSet {
             hits: Vec::new(),
             total_matched: 0,
@@ -35,6 +35,7 @@ pub fn search_folder(
         ))
     };
     let match_full_path = query.terms.contains('/');
+    let needs_size_filter = query.min_size.is_some() || query.max_size.is_some();
 
     let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
     let mut utf32_buf = Vec::with_capacity(256);
@@ -56,67 +57,86 @@ pub fn search_folder(
         }
 
         let is_dir = entry.file_type().is_dir();
-        let is_symlink = entry.file_type().is_symlink();
-        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(k) = query.kind {
+            match k {
+                EntryKindFilter::Dir if !is_dir => continue,
+                EntryKindFilter::File if is_dir => continue,
+                _ => {}
+            }
+        }
+        if needs_size_filter && is_dir {
+            continue;
+        }
+
         let ext = if is_dir {
             None
         } else {
             path.extension()
                 .map(|e| e.to_string_lossy().to_lowercase())
         };
+        if let Some(expected_ext) = &query.ext {
+            if is_dir {
+                continue;
+            }
+            match ext.as_deref() {
+                Some(e) if e.eq_ignore_ascii_case(expected_ext) => {}
+                _ => continue,
+            }
+        }
+
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let score = if let Some(pat) = &pattern {
+            utf32_buf.clear();
+            let hay = Utf32Str::new(&name, &mut utf32_buf);
+            if !match_full_path
+                && let Some(s) = pat.score(hay, &mut matcher)
+            {
+                s.saturating_add(100)
+            } else {
+                let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
+                utf32_buf.clear();
+                let rel_hay = Utf32Str::new(&rel, &mut utf32_buf);
+                let Some(s) = pat.score(rel_hay, &mut matcher) else {
+                    continue;
+                };
+                s
+            }
+        } else {
+            1
+        };
+
+        // 只有通过名称/类型/扩展名筛选的条目才调用 lstat 读取大小和修改时间
         let (size, modified) = match entry.metadata() {
             Ok(m) => (if is_dir { 0 } else { m.len() }, m.modified().ok()),
             Err(_) => (0, None),
         };
-
         if !query.matches_filters(is_dir, ext.as_deref(), size) {
             continue;
         }
 
-        let matched = if let Some(pat) = &pattern {
-            utf32_buf.clear();
-            let hay = Utf32Str::new(&name, &mut utf32_buf);
-            if !match_full_path
-                && let Some(score) = pat.score(hay, &mut matcher)
-            {
-                Some(score.saturating_add(100))
-            } else {
-                let rel = path
-                    .strip_prefix(root)
-                    .unwrap_or(&path)
-                    .to_string_lossy();
-                utf32_buf.clear();
-                let rel_hay = Utf32Str::new(&rel, &mut utf32_buf);
-                pat.score(rel_hay, &mut matcher)
-            }
-        } else {
-            Some(1)
+        total_matched += 1;
+        let is_symlink = entry.file_type().is_symlink();
+        let file_entry = FileEntry {
+            path,
+            is_hidden: name.starts_with('.'),
+            name,
+            is_dir,
+            is_symlink,
+            size,
+            modified,
+            extension: ext,
         };
-
-        if let Some(score) = matched {
-            total_matched += 1;
-            let file_entry = FileEntry {
-                path,
-                is_hidden: name.starts_with('.'),
-                name,
-                is_dir,
-                is_symlink,
-                size,
-                modified,
-                extension: ext,
-            };
-            hits.push(SearchHit {
-                entry: file_entry,
-                score,
-            });
-            if hits.len() > limit * 4 {
-                hits.sort_by_key(|a| std::cmp::Reverse(a.score));
-                hits.truncate(limit * 2);
-            }
+        hits.push(SearchHit {
+            entry: file_entry,
+            score,
+        });
+        if hits.len() > limit * 4 {
+            hits.select_nth_unstable_by_key(limit * 2, |a| std::cmp::Reverse(a.score));
+            hits.truncate(limit * 2);
         }
     }
 
-    hits.sort_by(|a, b| {
+    hits.sort_unstable_by(|a, b| {
         b.score
             .cmp(&a.score)
             .then_with(|| b.entry.is_dir.cmp(&a.entry.is_dir))

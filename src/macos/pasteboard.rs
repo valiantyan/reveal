@@ -11,9 +11,10 @@ pub enum ClipboardIntent {
 struct InternalClipboard {
     intent: ClipboardIntent,
     paths: Vec<PathBuf>,
+    change_count: isize,
 }
 
-/// 管理文件复制/剪切状态，并与 macOS 系统 NSPasteboard 文件 URL 双向同步
+/// 管理文件复制/剪切状态，并与 macOS 系统 NSPasteboard（含 changeCount 失效校验）双向同步
 #[derive(Default)]
 pub struct FileClipboard {
     internal: Mutex<Option<InternalClipboard>>,
@@ -24,22 +25,37 @@ impl FileClipboard {
         if paths.is_empty() {
             return;
         }
-        write_files_to_system_pasteboard(&paths);
-        *self.internal.lock() = Some(InternalClipboard { intent, paths });
+        let change_count = write_files_to_system_pasteboard(&paths);
+        *self.internal.lock() = Some(InternalClipboard {
+            intent,
+            paths,
+            change_count,
+        });
+    }
+
+    fn sync_and_get_internal(&self) -> Option<InternalClipboard> {
+        let current_count = pasteboard_change_count();
+        let mut guard = self.internal.lock();
+        if let Some(inner) = guard.as_ref()
+            && current_count != inner.change_count
+        {
+            *guard = None;
+            return None;
+        }
+        guard.clone()
     }
 
     pub fn is_cut(&self, path: &PathBuf) -> bool {
-        let guard = self.internal.lock();
         matches!(
-            guard.as_ref(),
+            self.sync_and_get_internal(),
             Some(c) if c.intent == ClipboardIntent::Cut && c.paths.contains(path)
         )
     }
 
-    /// 读取待粘贴的文件列表和意图（优先核对系统剪贴板，确保外部应用复制的文件也能直接粘贴）
+    /// 读取待粘贴的文件列表和意图（一旦系统剪贴板被其他应用覆写为文本等，立即失效内部记录）
     pub fn read(&self, force_move: bool) -> Option<(ClipboardIntent, Vec<PathBuf>)> {
+        let internal = self.sync_and_get_internal();
         let sys_files = read_files_from_system_pasteboard();
-        let internal = self.internal.lock().clone();
 
         if !sys_files.is_empty() {
             let intent = if force_move {
@@ -54,6 +70,7 @@ impl FileClipboard {
             return Some((intent, sys_files));
         }
 
+        // 仅当系统剪贴板 changeCount 未变化（例如测试环境无系统剪贴板写入）时允许回退内部记录
         internal.map(|c| {
             let intent = if force_move {
                 ClipboardIntent::Cut
@@ -73,7 +90,18 @@ impl FileClipboard {
 }
 
 #[cfg(target_os = "macos")]
-fn write_files_to_system_pasteboard(paths: &[PathBuf]) {
+fn pasteboard_change_count() -> isize {
+    use objc2_app_kit::NSPasteboard;
+    NSPasteboard::generalPasteboard().changeCount()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn pasteboard_change_count() -> isize {
+    0
+}
+
+#[cfg(target_os = "macos")]
+fn write_files_to_system_pasteboard(paths: &[PathBuf]) -> isize {
     use objc2::runtime::ProtocolObject;
     use objc2_app_kit::{NSPasteboard, NSPasteboardWriting};
     use objc2_foundation::{NSArray, NSString, NSURL};
@@ -97,10 +125,13 @@ fn write_files_to_system_pasteboard(paths: &[PathBuf]) {
         let arr = NSArray::from_slice(&refs);
         let _ = pb.writeObjects(&arr);
     }
+    pb.changeCount()
 }
 
 #[cfg(not(target_os = "macos"))]
-fn write_files_to_system_pasteboard(_paths: &[PathBuf]) {}
+fn write_files_to_system_pasteboard(_paths: &[PathBuf]) -> isize {
+    0
+}
 
 #[cfg(target_os = "macos")]
 fn read_files_from_system_pasteboard() -> Vec<PathBuf> {

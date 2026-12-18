@@ -13,7 +13,9 @@ use crate::ui::{AppServices, WorkspaceView, register_keybindings};
 use gpui::App;
 use gpui_platform::application;
 use parking_lot::RwLock;
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 fn main() {
     let config = AppConfig::load();
@@ -32,6 +34,8 @@ fn main() {
         icons: IconCache::new(),
         clipboard: Arc::new(FileClipboard::default()),
         quick_look: Arc::new(QuickLookController::default()),
+        next_window_id: Arc::new(AtomicU64::new(1)),
+        window_sessions: Arc::new(RwLock::new(HashMap::new())),
     };
 
     let session = SessionState::load();

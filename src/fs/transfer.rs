@@ -1,9 +1,13 @@
 use anyhow::{Result, bail};
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
+use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferOp {
@@ -55,25 +59,42 @@ pub enum TransferEvent {
 }
 
 pub struct TransferEngine {
-    event_tx: Sender<TransferEvent>,
-    event_rx: Receiver<TransferEvent>,
+    subscribers: Mutex<HashMap<u64, Sender<TransferEvent>>>,
     next_job_id: AtomicU64,
-    cancel_flags: parking_lot::Mutex<std::collections::HashMap<u64, Arc<AtomicBool>>>,
+    cancel_flags: Mutex<HashMap<u64, Arc<AtomicBool>>>,
 }
 
 impl TransferEngine {
     pub fn new() -> Arc<Self> {
-        let (event_tx, event_rx) = unbounded();
         Arc::new(Self {
-            event_tx,
-            event_rx,
+            subscribers: Mutex::new(HashMap::new()),
             next_job_id: AtomicU64::new(1),
-            cancel_flags: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            cancel_flags: Mutex::new(HashMap::new()),
         })
     }
 
-    pub fn receiver(&self) -> Receiver<TransferEvent> {
-        self.event_rx.clone()
+    pub fn subscribe(&self, window_id: u64) -> Receiver<TransferEvent> {
+        let (tx, rx) = unbounded();
+        self.subscribers.lock().insert(window_id, tx);
+        rx
+    }
+
+    pub fn unsubscribe(&self, window_id: u64) {
+        self.subscribers.lock().remove(&window_id);
+    }
+
+    fn send_to_owner(&self, owner_window_id: u64, event: TransferEvent) {
+        let mut subs = self.subscribers.lock();
+        if let Some(tx) = subs.get(&owner_window_id)
+            && tx.send(event).is_err()
+        {
+            subs.remove(&owner_window_id);
+        }
+    }
+
+    fn broadcast(&self, event: TransferEvent) {
+        let mut subs = self.subscribers.lock();
+        subs.retain(|_, tx| tx.send(event.clone()).is_ok());
     }
 
     pub fn cancel_job(&self, job_id: u64) {
@@ -84,6 +105,7 @@ impl TransferEngine {
 
     pub fn submit(
         self: &Arc<Self>,
+        owner_window_id: u64,
         op: TransferOp,
         sources: Vec<PathBuf>,
         dest_dir: PathBuf,
@@ -97,12 +119,13 @@ impl TransferEngine {
             .name(format!("reveal-transfer-{job_id}"))
             .spawn(move || {
                 let res = execute_transfer(
+                    &this,
+                    owner_window_id,
                     job_id,
                     op,
                     &sources,
                     &dest_dir,
                     &cancel,
-                    &this.event_tx,
                 );
                 this.cancel_flags.lock().remove(&job_id);
 
@@ -121,7 +144,8 @@ impl TransferEngine {
                     Err(e) => (cancel.load(Ordering::Relaxed), Some(e.to_string())),
                 };
 
-                let _ = this.event_tx.send(TransferEvent::Finished {
+                // 完成事件广播给所有窗口，确保多窗口都刷新受影响目录
+                this.broadcast(TransferEvent::Finished {
                     job_id,
                     op,
                     affected_dirs,
@@ -135,13 +159,45 @@ impl TransferEngine {
     }
 }
 
+fn is_same_entity(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+        _ => false,
+    }
+}
+
+fn is_self_or_descendant(src: &Path, dest_dir: &Path) -> bool {
+    let src_canon = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    let dst_canon = std::fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
+    dst_canon == src_canon || dst_canon.starts_with(&src_canon)
+}
+
+fn backup_path_for(target: &Path, job_id: u64) -> PathBuf {
+    let parent = target.parent().unwrap_or_else(|| Path::new(""));
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "item".into());
+    for attempt in 0..1000u32 {
+        let candidate = parent.join(format!(".reveal-backup-{job_id}-{attempt}-{name}"));
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    parent.join(format!(".reveal-backup-{job_id}-{name}"))
+}
+
 fn execute_transfer(
+    engine: &TransferEngine,
+    owner_window_id: u64,
     job_id: u64,
     op: TransferOp,
     sources: &[PathBuf],
     dest_dir: &Path,
     cancel: &AtomicBool,
-    event_tx: &Sender<TransferEvent>,
 ) -> Result<bool> {
     if !dest_dir.is_dir() {
         bail!("目标路径不是有效文件夹: {}", dest_dir.display());
@@ -161,30 +217,49 @@ fn execute_transfer(
         };
         let mut target = dest_dir.join(name);
 
-        // 防止将文件夹复制/移动到自身或子目录内导致死循环
-        if src.is_dir() && (dest_dir == src || dest_dir.starts_with(src)) {
-            bail!("无法将文件夹「{}」放入自身或其子目录中", name.to_string_lossy());
+        // 用 canonicalize 防止通过软链接路径将文件夹放入自身或子目录内
+        if src.is_dir() && is_self_or_descendant(src, dest_dir) {
+            bail!(
+                "无法将文件夹「{}」放入自身或其子目录中",
+                name.to_string_lossy()
+            );
         }
 
-        // 同目录复制直接生成“副本”而不弹冲突；同目录移动则跳过
-        if target == *src {
+        let mut overwrite_backup: Option<PathBuf> = None;
+
+        // 通过 (dev, ino) 判断是否指向同一物理实体（覆盖 /tmp 与 /private/tmp 等软链接场景）
+        if is_same_entity(src, &target) {
             match op {
                 TransferOp::Copy => target = unique_copy_path(&target),
                 TransferOp::Move => continue,
             }
-        } else if target.exists() {
+        } else if std::fs::symlink_metadata(&target).is_ok() {
             let action = match remembered_action {
                 Some(a) => a,
                 None => {
                     let (tx, rx) = unbounded();
-                    let _ = event_tx.send(TransferEvent::Conflict(ConflictPrompt {
-                        destination: target.clone(),
-                        responder: tx,
-                    }));
-                    let resolution = rx.recv().unwrap_or(ConflictResolution {
-                        action: ConflictAction::Skip,
-                        apply_to_all: false,
-                    });
+                    engine.send_to_owner(
+                        owner_window_id,
+                        TransferEvent::Conflict(ConflictPrompt {
+                            destination: target.clone(),
+                            responder: tx,
+                        }),
+                    );
+                    let resolution = loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Ok(true);
+                        }
+                        match rx.recv_timeout(Duration::from_millis(80)) {
+                            Ok(r) => break r,
+                            Err(RecvTimeoutError::Timeout) => continue,
+                            Err(RecvTimeoutError::Disconnected) => {
+                                break ConflictResolution {
+                                    action: ConflictAction::Skip,
+                                    apply_to_all: false,
+                                };
+                            }
+                        }
+                    };
                     if resolution.apply_to_all {
                         remembered_action = Some(resolution.action);
                     }
@@ -196,33 +271,37 @@ fn execute_transfer(
                 ConflictAction::Skip => continue,
                 ConflictAction::KeepBoth => target = unique_copy_path(&target),
                 ConflictAction::Overwrite => {
-                    if target.is_dir() {
-                        std::fs::remove_dir_all(&target)?;
-                    } else {
-                        std::fs::remove_file(&target)?;
-                    }
+                    // 安全覆盖：先备份原目标到同目录隐藏路径，待新写入成功后再删除备份；失败/取消自动回滚
+                    let backup = backup_path_for(&target, job_id);
+                    std::fs::rename(&target, &backup)?;
+                    overwrite_backup = Some(backup);
                 }
             }
         }
 
         let item_name = name.to_string_lossy().into_owned();
-        let _ = event_tx.send(TransferEvent::Progress(TransferProgress {
-            job_id,
-            op,
-            current_item: item_name.clone(),
-            done_items: idx,
-            total_items,
-            completed_bytes,
-            total_bytes,
-        }));
+        engine.send_to_owner(
+            owner_window_id,
+            TransferEvent::Progress(TransferProgress {
+                job_id,
+                op,
+                current_item: item_name.clone(),
+                done_items: idx,
+                total_items,
+                completed_bytes,
+                total_bytes,
+            }),
+        );
 
-        match op {
+        let transfer_res: Result<()> = match op {
             TransferOp::Move => {
-                // 同卷 O(1) 原子 rename；跨卷失败时退化为复制后删除源
                 if std::fs::rename(src, &target).is_ok() {
                     completed_bytes = completed_bytes.saturating_add(compute_size(&target));
+                    Ok(())
                 } else {
                     copy_recursive(
+                        engine,
+                        owner_window_id,
                         src,
                         &target,
                         cancel,
@@ -233,41 +312,66 @@ fn execute_transfer(
                         &item_name,
                         idx,
                         total_items,
-                        event_tx,
-                    )?;
-                    if cancel.load(Ordering::Relaxed) {
-                        return Ok(true);
-                    }
-                    if src.is_dir() {
-                        std::fs::remove_dir_all(src)?;
-                    } else {
-                        std::fs::remove_file(src)?;
-                    }
+                    )
+                    .and_then(|()| {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        if src.is_dir() {
+                            std::fs::remove_dir_all(src)?;
+                        } else {
+                            std::fs::remove_file(src)?;
+                        }
+                        Ok(())
+                    })
                 }
             }
-            TransferOp::Copy => {
-                copy_recursive(
-                    src,
-                    &target,
-                    cancel,
-                    &mut completed_bytes,
-                    total_bytes,
-                    job_id,
-                    op,
-                    &item_name,
-                    idx,
-                    total_items,
-                    event_tx,
-                )?;
+            TransferOp::Copy => copy_recursive(
+                engine,
+                owner_window_id,
+                src,
+                &target,
+                cancel,
+                &mut completed_bytes,
+                total_bytes,
+                job_id,
+                op,
+                &item_name,
+                idx,
+                total_items,
+            ),
+        };
+
+        let failed_or_canceled = transfer_res.is_err() || cancel.load(Ordering::Relaxed);
+        if failed_or_canceled {
+            if let Some(backup) = overwrite_backup {
+                // 清理半成品并恢复原有目标文件
+                let _ = remove_path_any(&target);
+                let _ = std::fs::rename(&backup, &target);
             }
+            transfer_res?;
+            return Ok(true);
+        } else if let Some(backup) = overwrite_backup {
+            let _ = remove_path_any(&backup);
         }
     }
 
     Ok(cancel.load(Ordering::Relaxed))
 }
 
+fn remove_path_any(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn copy_recursive(
+    engine: &TransferEngine,
+    owner_window_id: u64,
     src: &Path,
     dst: &Path,
     cancel: &AtomicBool,
@@ -278,7 +382,6 @@ fn copy_recursive(
     current_item: &str,
     done_items: usize,
     total_items: usize,
-    event_tx: &Sender<TransferEvent>,
 ) -> Result<()> {
     if cancel.load(Ordering::Relaxed) {
         return Ok(());
@@ -294,6 +397,8 @@ fn copy_recursive(
         for entry in std::fs::read_dir(src)? {
             let entry = entry?;
             copy_recursive(
+                engine,
+                owner_window_id,
                 &entry.path(),
                 &dst.join(entry.file_name()),
                 cancel,
@@ -304,7 +409,6 @@ fn copy_recursive(
                 current_item,
                 done_items,
                 total_items,
-                event_tx,
             )?;
             if cancel.load(Ordering::Relaxed) {
                 return Ok(());
@@ -332,15 +436,18 @@ fn copy_recursive(
         *completed_bytes = completed_bytes.saturating_add(n as u64);
         if completed_bytes.saturating_sub(last_sent) >= 512 * 1024 {
             last_sent = *completed_bytes;
-            let _ = event_tx.send(TransferEvent::Progress(TransferProgress {
-                job_id,
-                op,
-                current_item: current_item.to_string(),
-                done_items,
-                total_items,
-                completed_bytes: *completed_bytes,
-                total_bytes,
-            }));
+            engine.send_to_owner(
+                owner_window_id,
+                TransferEvent::Progress(TransferProgress {
+                    job_id,
+                    op,
+                    current_item: current_item.to_string(),
+                    done_items,
+                    total_items,
+                    completed_bytes: *completed_bytes,
+                    total_bytes,
+                }),
+            );
         }
     }
     let _ = std::fs::set_permissions(dst, meta.permissions());
@@ -375,12 +482,12 @@ pub fn unique_copy_path(dest: &Path) -> PathBuf {
         .unwrap_or_default();
 
     let first = parent.join(format!("{stem} 副本{ext}"));
-    if !first.exists() {
+    if std::fs::symlink_metadata(&first).is_err() {
         return first;
     }
     for i in 2..10_000 {
         let candidate = parent.join(format!("{stem} 副本 {i}{ext}"));
-        if !candidate.exists() {
+        if std::fs::symlink_metadata(&candidate).is_err() {
             return candidate;
         }
     }
@@ -405,8 +512,8 @@ mod tests {
         std::fs::write(dst_dir.join("hello.txt"), "existing").unwrap();
 
         let engine = TransferEngine::new();
-        let rx = engine.receiver();
-        let _job_id = engine.submit(TransferOp::Copy, vec![file.clone()], dst_dir.clone());
+        let rx = engine.subscribe(1);
+        let _job_id = engine.submit(1, TransferOp::Copy, vec![file.clone()], dst_dir.clone());
 
         loop {
             match rx.recv().unwrap() {
@@ -419,7 +526,9 @@ mod tests {
                         })
                         .unwrap();
                 }
-                TransferEvent::Finished { error, canceled, .. } => {
+                TransferEvent::Finished {
+                    error, canceled, ..
+                } => {
                     assert!(error.is_none());
                     assert!(!canceled);
                     break;
@@ -428,8 +537,14 @@ mod tests {
             }
         }
 
-        assert_eq!(std::fs::read_to_string(dst_dir.join("hello.txt")).unwrap(), "existing");
-        assert_eq!(std::fs::read_to_string(dst_dir.join("hello 副本.txt")).unwrap(), "v1");
+        assert_eq!(
+            std::fs::read_to_string(dst_dir.join("hello.txt")).unwrap(),
+            "existing"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst_dir.join("hello 副本.txt")).unwrap(),
+            "v1"
+        );
 
         // 测试移动 + Overwrite + apply_to_all
         let f1 = src_dir.join("a.txt");
@@ -439,7 +554,12 @@ mod tests {
         std::fs::write(dst_dir.join("a.txt"), "old-a").unwrap();
         std::fs::write(dst_dir.join("b.txt"), "old-b").unwrap();
 
-        let _ = engine.submit(TransferOp::Move, vec![f1.clone(), f2.clone()], dst_dir.clone());
+        let _ = engine.submit(
+            1,
+            TransferOp::Move,
+            vec![f1.clone(), f2.clone()],
+            dst_dir.clone(),
+        );
         let mut prompts = 0;
         loop {
             match rx.recv().unwrap() {
@@ -453,7 +573,9 @@ mod tests {
                         })
                         .unwrap();
                 }
-                TransferEvent::Finished { error, canceled, .. } => {
+                TransferEvent::Finished {
+                    error, canceled, ..
+                } => {
                     assert!(error.is_none());
                     assert!(!canceled);
                     break;
@@ -463,18 +585,89 @@ mod tests {
         }
         assert_eq!(prompts, 1, "apply_to_all 后不应重复弹窗");
         assert!(!f1.exists() && !f2.exists());
-        assert_eq!(std::fs::read_to_string(dst_dir.join("a.txt")).unwrap(), "new-a");
-        assert_eq!(std::fs::read_to_string(dst_dir.join("b.txt")).unwrap(), "new-b");
+        assert_eq!(
+            std::fs::read_to_string(dst_dir.join("a.txt")).unwrap(),
+            "new-a"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst_dir.join("b.txt")).unwrap(),
+            "new-b"
+        );
 
         // 防止文件夹复制到自身子目录
         let nested = src_dir.join("nested");
         std::fs::create_dir_all(&nested).unwrap();
-        let _ = engine.submit(TransferOp::Copy, vec![src_dir.clone()], nested);
+        let _ = engine.submit(1, TransferOp::Copy, vec![src_dir.clone()], nested);
         loop {
             if let TransferEvent::Finished { error, .. } = rx.recv().unwrap() {
                 assert!(error.is_some());
                 break;
             }
         }
+    }
+
+    #[test]
+    fn same_inode_symlink_copy_never_deletes_source_and_overwrite_rolls_back() {
+        let dir = tempdir().unwrap();
+        let real_dir = dir.path().join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let link_dir = dir.path().join("alias");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        let orig = real_dir.join("important.txt");
+        std::fs::write(&orig, "precious").unwrap();
+
+        let engine = TransferEngine::new();
+        let rx = engine.subscribe(1);
+
+        // 通过软链接别名路径向同一物理目录复制：绝不可覆盖删除原文件，应生成副本
+        let _ = engine.submit(
+            1,
+            TransferOp::Copy,
+            vec![link_dir.join("important.txt")],
+            real_dir.clone(),
+        );
+        loop {
+            if let TransferEvent::Finished { error, .. } = rx.recv().unwrap() {
+                assert!(error.is_none());
+                break;
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&orig).unwrap(), "precious");
+        assert_eq!(
+            std::fs::read_to_string(real_dir.join("important 副本.txt")).unwrap(),
+            "precious"
+        );
+
+        // 覆盖过程中若源不存在导致失败，目标原文件应自动回滚保留
+        let missing_src = dir.path().join("important.txt");
+        std::fs::write(&missing_src, "temp").unwrap();
+        let dst_target = real_dir.join("important.txt");
+        let _ = engine.submit(1, TransferOp::Copy, vec![missing_src.clone()], real_dir.clone());
+        loop {
+            match rx.recv().unwrap() {
+                TransferEvent::Conflict(prompt) => {
+                    // 在响应覆盖前删掉源文件以模拟拷贝失败
+                    std::fs::remove_file(&missing_src).unwrap();
+                    prompt
+                        .responder
+                        .send(ConflictResolution {
+                            action: ConflictAction::Overwrite,
+                            apply_to_all: false,
+                        })
+                        .unwrap();
+                }
+                TransferEvent::Finished { error, .. } => {
+                    assert!(error.is_some());
+                    break;
+                }
+                TransferEvent::Progress(_) => {}
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(&dst_target).unwrap(),
+            "precious",
+            "覆盖失败后原有目标文件必须被完整回滚保留"
+        );
     }
 }

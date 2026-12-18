@@ -6,10 +6,11 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// macOS 原生文件图标与图片缩略图双级缓存
+/// macOS 原生文件图标与图片缩略图双级缓存（避免 PNG 编解码往返，并支持 `.app` 异步加载）
 #[derive(Default)]
 pub struct IconCache {
     icons: Mutex<HashMap<String, Arc<RenderImage>>>,
+    inflight_icons: Mutex<HashSet<String>>,
     thumbnails: Mutex<HashMap<PathBuf, Arc<RenderImage>>>,
     inflight_thumbs: Mutex<HashSet<PathBuf>>,
 }
@@ -19,20 +20,57 @@ impl IconCache {
         Arc::new(Self::default())
     }
 
-    /// 同步获取（并按扩展名或路径缓存）macOS 原生文件/目录图标
-    pub fn icon_for_path(&self, path: &Path, is_dir: bool) -> Option<Arc<RenderImage>> {
-        let key = icon_cache_key(path, is_dir);
-        if let Some(cached) = self.icons.lock().get(&key) {
-            return Some(Arc::clone(cached));
-        }
+    pub fn is_app_bundle(path: &Path, is_dir: bool) -> bool {
+        is_dir && path.extension().and_then(|e| e.to_str()) == Some("app")
+    }
 
+    /// 命中缓存直接返回；非 `.app` 按扩展名同步缓存，`.app` 返回 None 交由后台异步加载避免卡顿
+    pub fn get_cached_icon(&self, path: &Path, is_dir: bool) -> Option<Arc<RenderImage>> {
+        let key = icon_cache_key(path, is_dir);
+        self.icons.lock().get(&key).cloned()
+    }
+
+    pub fn is_icon_inflight(&self, path: &Path, is_dir: bool) -> bool {
+        let key = icon_cache_key(path, is_dir);
+        self.inflight_icons.lock().contains(&key)
+    }
+
+    pub fn load_icon_if_needed(&self, path: &Path, is_dir: bool) -> bool {
+        let key = icon_cache_key(path, is_dir);
+        if self.icons.lock().contains_key(&key) {
+            return false;
+        }
+        {
+            let mut inflight = self.inflight_icons.lock();
+            if !inflight.insert(key.clone()) {
+                return false;
+            }
+        }
+        let loaded = if let Some(img) = load_macos_icon_render_image(path, 32) {
+            let mut guard = self.icons.lock();
+            if guard.len() > 512 {
+                guard.clear();
+            }
+            guard.insert(key.clone(), Arc::new(img));
+            true
+        } else {
+            false
+        };
+        self.inflight_icons.lock().remove(&key);
+        loaded
+    }
+
+    pub fn icon_for_path_sync(&self, path: &Path, is_dir: bool) -> Option<Arc<RenderImage>> {
+        if let Some(cached) = self.get_cached_icon(path, is_dir) {
+            return Some(cached);
+        }
         let img = load_macos_icon_render_image(path, 32)?;
         let arc = Arc::new(img);
         let mut guard = self.icons.lock();
         if guard.len() > 512 {
             guard.clear();
         }
-        guard.insert(key, Arc::clone(&arc));
+        guard.insert(icon_cache_key(path, is_dir), Arc::clone(&arc));
         Some(arc)
     }
 
@@ -40,7 +78,6 @@ impl IconCache {
         self.thumbnails.lock().get(path).cloned()
     }
 
-    /// 标记缩略图请求并同步解码（供 GPUI background_executor 调用）
     pub fn load_thumbnail_if_needed(&self, path: &Path) -> bool {
         if self.thumbnails.lock().contains_key(path) {
             return false;
@@ -100,8 +137,8 @@ fn decode_thumbnail(path: &Path, max_dim: u32) -> Option<RenderImage> {
 
 #[cfg(target_os = "macos")]
 fn load_macos_icon_render_image(path: &Path, size_px: u32) -> Option<RenderImage> {
-    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSWorkspace};
-    use objc2_foundation::{NSDictionary, NSSize, NSString};
+    use objc2_app_kit::{NSBitmapImageRep, NSWorkspace};
+    use objc2_foundation::{NSSize, NSString};
 
     let path_str = path.to_str()?;
     let ns_path = NSString::from_str(path_str);
@@ -111,16 +148,48 @@ fn load_macos_icon_render_image(path: &Path, size_px: u32) -> Option<RenderImage
 
     let tiff_data = image.TIFFRepresentation()?;
     let rep = NSBitmapImageRep::imageRepWithData(&tiff_data)?;
-    let props = NSDictionary::new();
-    let png_data = unsafe {
-        rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props)
-    }?;
-    let bytes = unsafe { png_data.as_bytes_unchecked() };
-    let decoded = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?;
-    let resized = decoded
-        .resize_exact(size_px, size_px, image::imageops::FilterType::Triangle)
-        .to_rgba8();
-    Some(rgba_to_gpui_render_image(resized))
+
+    // 直接从 NSBitmapImageRep 读取原始像素缓冲，免去无意义的 PNG 压缩/解压往返
+    let w = rep.pixelsWide();
+    let h = rep.pixelsHigh();
+    let spp = rep.samplesPerPixel();
+    let bpp = rep.bitsPerSample();
+    let row_bytes = rep.bytesPerRow();
+    let ptr = rep.bitmapData();
+
+    if w > 0 && h > 0 && bpp == 8 && (spp == 4 || spp == 3) && !ptr.is_null() {
+        let w = w as usize;
+        let h = h as usize;
+        let spp = spp as usize;
+        let row_bytes = row_bytes as usize;
+        let raw = unsafe { std::slice::from_raw_parts(ptr, row_bytes * h) };
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            let row = &raw[y * row_bytes..y * row_bytes + w * spp];
+            if spp == 4 {
+                rgba.extend_from_slice(row);
+            } else {
+                for rgb in row.as_chunks::<3>().0 {
+                    rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                }
+            }
+        }
+        if let Some(buf) = RgbaImage::from_raw(w as u32, h as u32, rgba) {
+            let resized = if buf.width() == size_px && buf.height() == size_px {
+                buf
+            } else {
+                image::imageops::resize(
+                    &buf,
+                    size_px,
+                    size_px,
+                    image::imageops::FilterType::Triangle,
+                )
+            };
+            return Some(rgba_to_gpui_render_image(resized));
+        }
+    }
+
+    None
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -137,10 +206,12 @@ mod tests {
     fn load_native_macos_icon_and_thumbnail() {
         let dir = tempdir().unwrap();
         let cache = IconCache::new();
-        let dir_icon = cache.icon_for_path(dir.path(), true);
-        assert!(dir_icon.is_some(), "应能通过 NSWorkspace 获取 macOS 原生目录图标");
+        let dir_icon = cache.icon_for_path_sync(dir.path(), true);
+        assert!(
+            dir_icon.is_some(),
+            "应能直接从 NSBitmapImageRep 像素缓冲提取 macOS 原生目录图标"
+        );
 
-        // 创建一张最小合法 PNG 并验证异步缩略图解码
         let img_path = dir.path().join("sample.png");
         let img = image::RgbaImage::from_pixel(32, 32, image::Rgba([255, 0, 0, 255]));
         img.save(&img_path).unwrap();

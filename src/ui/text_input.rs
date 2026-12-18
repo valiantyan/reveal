@@ -375,14 +375,14 @@ impl EntityInputHandler for TextInput {
         } else {
             self.marked_range = None;
         }
+        let max_end = range.start + new_text.len();
         self.selected_range = new_selected_range_utf16
             .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .map(|r| (r.start + range.start)..(r.end + range.start))
-            .unwrap_or_else(|| {
-                let end = range.start + new_text.len();
-                end..end
-            });
+            .map(|r| {
+                let rel = utf16_range_to_utf8(new_text, r);
+                (range.start + rel.start).min(max_end)..(range.start + rel.end).min(max_end)
+            })
+            .unwrap_or(max_end..max_end);
         cx.emit(InputEvent::Changed(self.content.clone()));
         cx.notify();
     }
@@ -585,6 +585,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::on_submit_cmd))
             .on_action(cx.listener(Self::on_escape))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
                 window.focus(&this.focus_handle, cx);
                 if let (Some(bounds), Some(layout)) = (this.last_bounds, this.last_layout.as_ref()) {
                     let local_x = ev.position.x - bounds.left();
@@ -598,5 +599,52 @@ impl Render for TextInput {
             .child(TextElement {
                 input: cx.entity().clone(),
             })
+    }
+}
+
+/// 将相对于单段文本 `text` 的 UTF-16 偏移转换为合法的 UTF-8 字节偏移
+pub(crate) fn utf16_offset_to_utf8(text: &str, utf16_offset: usize) -> usize {
+    let mut utf8 = 0;
+    let mut utf16 = 0;
+    for ch in text.chars() {
+        if utf16 >= utf16_offset {
+            break;
+        }
+        utf16 += ch.len_utf16();
+        utf8 += ch.len_utf8();
+    }
+    utf8
+}
+
+pub(crate) fn utf16_range_to_utf8(text: &str, range_utf16: &Range<usize>) -> Range<usize> {
+    let start = utf16_offset_to_utf8(text, range_utf16.start);
+    let end = utf16_offset_to_utf8(text, range_utf16.end);
+    start..end.max(start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ime_utf16_relative_range_with_chinese_prefix() {
+        // 模拟输入框已有中文 "文"（3 字节），在其后组合输入 "你好"（2 个 UTF-16 单元，6 字节）
+        let prefix = "文";
+        let marked = "你好";
+        let content = format!("{prefix}{marked}");
+        let rel = utf16_range_to_utf8(marked, &(1..2));
+        let start = prefix.len() + rel.start;
+        let end = prefix.len() + rel.end;
+        assert!(content.is_char_boundary(start));
+        assert!(content.is_char_boundary(end));
+        assert_eq!(&content[start..end], "好");
+
+        // 组合输入 ASCII 拼音 "n"（1 个 UTF-16 单元）时不会越界
+        let marked_ascii = "n";
+        let content2 = format!("{prefix}{marked_ascii}");
+        let rel2 = utf16_range_to_utf8(marked_ascii, &(1..1));
+        let pos = prefix.len() + rel2.start;
+        assert_eq!(pos, content2.len());
+        assert!(content2.is_char_boundary(pos));
     }
 }
