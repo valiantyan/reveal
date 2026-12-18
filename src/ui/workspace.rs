@@ -464,6 +464,7 @@ impl WorkspaceView {
                                 error,
                             } => {
                                 this.active_transfers.remove(&job_id);
+                                this.conflict_queue.retain(|p| p.job_id != job_id);
                                 if affected_dirs.iter().any(|d| {
                                     *d == active_dir
                                         || active_dir_canon
@@ -1326,6 +1327,7 @@ impl WorkspaceView {
         }
         let n = paths.len();
         let index = Arc::clone(&self.services.index);
+        let origin_tab_id = self.tab_bar.active_id;
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -1339,7 +1341,9 @@ impl WorkspaceView {
                 .await;
             let _ = this.update(cx, |this, cx| match res {
                 Ok(()) => {
-                    this.refresh_after_mutation(cx);
+                    if this.tab_bar.active_id == origin_tab_id {
+                        this.refresh_after_mutation(cx);
+                    }
                     this.show_toast(format!("已移入废纸篓 ({n} 项)"), false, cx);
                 }
                 Err(e) => this.show_toast(e.to_string(), true, cx),
@@ -1425,13 +1429,11 @@ impl WorkspaceView {
         self.step_selection(1, true, cx);
     }
 
+    /// 按由顶到底的严格层级顺序关闭浮层/编辑态：
+    /// 右键菜单 > 冲突确认 > 永久删除确认 > 设置弹窗 > 重命名/路径编辑 > 实时搜索 > 清空选区
     fn on_escape(&mut self, _: &EscapeAction, window: &mut Window, cx: &mut Context<Self>) {
         if self.context_menu.is_some() {
             self.context_menu = None;
-        } else if self.renaming_path.is_some() || self.editing_path {
-            self.renaming_path = None;
-            self.editing_path = false;
-            window.focus(&self.focus_handle, cx);
         } else if let Some(prompt) = self.conflict_queue.pop_front() {
             let _ = prompt.responder.send(crate::fs::ConflictResolution {
                 action: crate::fs::ConflictAction::Skip,
@@ -1439,11 +1441,15 @@ impl WorkspaceView {
             });
             self.conflict_apply_all = false;
             window.focus(&self.focus_handle, cx);
+        } else if self.confirm_perm_delete.is_some() {
+            self.confirm_perm_delete = None;
+            window.focus(&self.focus_handle, cx);
         } else if self.show_settings {
             self.show_settings = false;
             window.focus(&self.focus_handle, cx);
-        } else if self.confirm_perm_delete.is_some() {
-            self.confirm_perm_delete = None;
+        } else if self.renaming_path.is_some() || self.editing_path {
+            self.renaming_path = None;
+            self.editing_path = false;
             window.focus(&self.focus_handle, cx);
         } else if self.search_results.is_some() && !self.tab_bar.active().is_search_tab() {
             self.clear_live_search(window, cx);

@@ -30,6 +30,7 @@ pub struct ConflictResolution {
 
 #[derive(Debug, Clone)]
 pub struct ConflictPrompt {
+    pub job_id: u64,
     pub destination: PathBuf,
     pub responder: Sender<ConflictResolution>,
 }
@@ -248,6 +249,7 @@ fn execute_transfer(
                     engine.send_to_owner(
                         owner_window_id,
                         TransferEvent::Conflict(ConflictPrompt {
+                            job_id,
                             destination: target.clone(),
                             responder: tx,
                         }),

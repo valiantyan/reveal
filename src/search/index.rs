@@ -288,8 +288,8 @@ impl GlobalIndex {
     }
 
     pub fn upsert_path(&self, path: &Path) {
-        let canonical = canonicalize_path_best_effort(path);
-        // 统一规范化根路径与事件路径，避免 /tmp 与 /private/tmp 产生重复条目或漏删
+        let canonical = canonicalize_parent_preserve_leaf(path);
+        // 统一规范化根路径与事件路径，避免 /tmp 与 /private/tmp 产生重复条目，且绝不跟随末级软链接
         let norm_roots = normalize_roots(&self.roots.read());
         if !norm_roots
             .iter()
@@ -303,7 +303,7 @@ impl GlobalIndex {
             return;
         }
         if let Ok(meta) = std::fs::symlink_metadata(&canonical) {
-            let is_dir = meta.is_dir();
+            let is_dir = meta.file_type().is_dir();
             let size = if is_dir { 0 } else { meta.len() };
             let entry = IndexedEntry::from_path_and_meta(
                 canonical.clone(),
@@ -332,7 +332,7 @@ impl GlobalIndex {
     }
 
     pub fn remove_path(&self, path: &Path) {
-        let canonical = canonicalize_path_best_effort(path);
+        let canonical = canonicalize_parent_preserve_leaf(path);
         let mut guard = self.data.write();
         let key = if guard.path_to_idx.contains_key(&canonical) {
             canonical
@@ -374,7 +374,7 @@ impl GlobalIndex {
         });
 
         if let Ok(mut watcher) = watcher_res {
-            for root in roots {
+            for root in normalize_roots(&roots) {
                 if root.exists() {
                     let _ = watcher.watch(&root, RecursiveMode::Recursive);
                 }
@@ -518,10 +518,8 @@ pub fn scan_roots(roots: &[PathBuf], excluded: &[String]) -> Vec<IndexedEntry> {
     scan_roots_cancellable(roots, excluded, &dummy_gen, 1).unwrap_or_default()
 }
 
-fn canonicalize_path_best_effort(path: &Path) -> PathBuf {
-    if let Ok(c) = std::fs::canonicalize(path) {
-        return c;
-    }
+/// 仅规范化父目录并保留末级文件名，绝不跟随末级符号链接（避免把软链接误解析为其指向目标）
+fn canonicalize_parent_preserve_leaf(path: &Path) -> PathBuf {
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
         && let Ok(pc) = std::fs::canonicalize(parent)
     {
@@ -533,7 +531,7 @@ fn canonicalize_path_best_effort(path: &Path) -> PathBuf {
 fn normalize_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut sorted: Vec<PathBuf> = roots
         .iter()
-        .map(|p| canonicalize_path_best_effort(p))
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
         .collect();
     sorted.sort_by_key(|p| p.components().count());
     let mut deduped: Vec<PathBuf> = Vec::with_capacity(sorted.len());
@@ -708,7 +706,20 @@ mod tests {
         assert_eq!(after_rename.hits.len(), 1);
         assert_eq!(
             after_rename.hits[0].entry.path,
-            canonicalize_path_best_effort(&new_dir.join("tab_bar.rs"))
+            canonicalize_parent_preserve_leaf(&new_dir.join("tab_bar.rs"))
+        );
+
+        // 指向目录的符号链接增删不得跟随目标目录或误删目标子树
+        let link = root.join("views_link");
+        std::os::unix::fs::symlink(&new_dir, &link).unwrap();
+        index.upsert_path(&link);
+        assert_eq!(index.search(&SearchQuery::parse("views_link"), 10, &cancel).hits.len(), 1);
+        index.remove_path(&link);
+        assert!(index.search(&SearchQuery::parse("views_link"), 10, &cancel).hits.is_empty());
+        assert_eq!(
+            index.search(&SearchQuery::parse("tab_bar"), 10, &cancel).hits.len(),
+            1,
+            "删除目录软链接后原目标目录内子文件必须完好保留在索引中"
         );
 
         // 无 `/` 时不匹配父路径名 "workspace"，显式含 `/` 时才按路径匹配

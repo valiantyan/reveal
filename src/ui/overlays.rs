@@ -9,6 +9,8 @@ use gpui::{
 };
 
 impl WorkspaceView {
+    /// 渲染顺序严格由底到顶：传输浮层 < 设置弹窗 < 永久删除确认 < 冲突确认 < 右键菜单，
+    /// 与 `on_escape` 及焦点回收优先级保持完全一致
     pub(crate) fn render_overlays(
         &self,
         colors: ThemeColors,
@@ -19,16 +21,16 @@ impl WorkspaceView {
         if let Some(el) = self.render_transfer_pill(colors, cx) {
             layers.push(el);
         }
-        if let Some(el) = self.render_context_menu(colors, window, cx) {
-            layers.push(el);
-        }
-        if let Some(el) = self.render_conflict_dialog(colors, cx) {
+        if let Some(el) = self.render_settings_modal(colors, cx) {
             layers.push(el);
         }
         if let Some(el) = self.render_perm_delete_dialog(colors, cx) {
             layers.push(el);
         }
-        if let Some(el) = self.render_settings_modal(colors, cx) {
+        if let Some(el) = self.render_conflict_dialog(colors, cx) {
+            layers.push(el);
+        }
+        if let Some(el) = self.render_context_menu(colors, window, cx) {
             layers.push(el);
         }
         layers
@@ -591,12 +593,13 @@ impl WorkspaceView {
                                                 if let Some(list) = this.confirm_perm_delete.take() {
                                                     let index =
                                                         std::sync::Arc::clone(&this.services.index);
+                                                    let origin_tab_id = this.tab_bar.active_id;
                                                     this.show_toast(
                                                         "正在后台永久删除...",
                                                         false,
                                                         cx,
                                                     );
-                                                    // 递归删除与索引移除均在后台顺序执行，完成后再刷新视图
+                                                    // 递归删除与索引移除均在后台顺序执行，完成后仅在仍停留于原标签页时刷新
                                                     cx.spawn(async move |this, cx| {
                                                         let res = cx
                                                             .background_executor()
@@ -609,9 +612,13 @@ impl WorkspaceView {
                                                             })
                                                             .await;
                                                         let _ = this.update(cx, |this, cx| {
+                                                            if this.tab_bar.active_id
+                                                                == origin_tab_id
+                                                            {
+                                                                this.refresh_after_mutation(cx);
+                                                            }
                                                             match res {
                                                                 Ok(()) => {
-                                                                    this.refresh_after_mutation(cx);
                                                                     this.show_toast(
                                                                         "已永久删除选中项目",
                                                                         false,
@@ -619,7 +626,6 @@ impl WorkspaceView {
                                                                     );
                                                                 }
                                                                 Err(e) => {
-                                                                    this.refresh_after_mutation(cx);
                                                                     this.show_toast(
                                                                         e.to_string(),
                                                                         true,
