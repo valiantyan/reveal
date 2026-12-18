@@ -1,0 +1,142 @@
+pub mod transfer;
+pub mod watcher;
+
+use crate::model::{FileEntry, SortSpec};
+use anyhow::{Context, Result, bail};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+pub use transfer::{
+    ConflictAction, ConflictPrompt, ConflictResolution, TransferEngine, TransferEvent, TransferOp,
+    TransferProgress,
+};
+pub use watcher::DirWatcher;
+
+pub fn list_directory(dir: &Path, show_hidden: bool, sort: SortSpec) -> Result<Vec<FileEntry>> {
+    let mut entries = Vec::new();
+    let rd = std::fs::read_dir(dir)
+        .with_context(|| format!("无法读取目录: {}", dir.display()))?;
+
+    for item in rd.flatten() {
+        let path = item.path();
+        if let Ok(entry) = FileEntry::from_path(path) {
+            if !show_hidden && entry.is_hidden {
+                continue;
+            }
+            entries.push(entry);
+        }
+    }
+    sort.sort_entries(&mut entries);
+    Ok(entries)
+}
+
+pub fn validate_entry_name(name: &str) -> Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        bail!("名称不能为空");
+    }
+    if trimmed == "." || trimmed == ".." {
+        bail!("名称不能为 . 或 ..");
+    }
+    if trimmed.contains('/') || trimmed.contains('\0') {
+        bail!("名称不能包含 / 或非法空字符");
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn create_unique_folder(parent: &Path, base_name: &str) -> Result<PathBuf> {
+    let mut candidate = parent.join(base_name);
+    let mut n = 2usize;
+    while candidate.exists() {
+        candidate = parent.join(format!("{base_name} {n}"));
+        n += 1;
+    }
+    std::fs::create_dir(&candidate)
+        .with_context(|| format!("创建文件夹失败: {}", candidate.display()))?;
+    Ok(candidate)
+}
+
+pub fn rename_entry(from: &Path, new_name: &str) -> Result<PathBuf> {
+    let clean = validate_entry_name(new_name)?;
+    let Some(parent) = from.parent() else {
+        bail!("无法重命名根目录");
+    };
+    let to = parent.join(&clean);
+    if from == to {
+        return Ok(to);
+    }
+
+    if to.exists() {
+        // 允许 APFS 大小写不敏感卷上仅修改大小写的重命名（同一 inode）
+        let same_inode = match (std::fs::symlink_metadata(from), std::fs::symlink_metadata(&to)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        };
+        if !same_inode {
+            bail!("同名文件或文件夹已存在: {clean}");
+        }
+    }
+
+    std::fs::rename(from, &to)
+        .with_context(|| format!("重命名失败: {} -> {}", from.display(), to.display()))?;
+    Ok(to)
+}
+
+pub fn move_to_trash(paths: &[PathBuf]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    trash::delete_all(paths).context("移入废纸篓失败")?;
+    Ok(())
+}
+
+pub fn delete_permanently(paths: &[PathBuf]) -> Result<()> {
+    for path in paths {
+        let meta = std::fs::symlink_metadata(path)
+            .with_context(|| format!("无法访问: {}", path.display()))?;
+        if meta.file_type().is_dir() {
+            std::fs::remove_dir_all(path)
+                .with_context(|| format!("永久删除目录失败: {}", path.display()))?;
+        } else {
+            std::fs::remove_file(path)
+                .with_context(|| format!("永久删除文件失败: {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn crud_folder_rename_and_delete() {
+        let dir = tempdir().unwrap();
+        let created = create_unique_folder(dir.path(), "项目文档").unwrap();
+        assert!(created.is_dir());
+        let created2 = create_unique_folder(dir.path(), "项目文档").unwrap();
+        assert_eq!(created2.file_name().unwrap(), "项目文档 2");
+
+        assert!(validate_entry_name("bad/name").is_err());
+        assert!(validate_entry_name("..").is_err());
+        assert!(validate_entry_name("   ").is_err());
+
+        let renamed = rename_entry(&created, "归档文档").unwrap();
+        assert!(renamed.is_dir());
+        assert!(!created.exists());
+
+        // 测试大小写重命名兼容 APFS
+        let f = dir.path().join("demo.txt");
+        std::fs::write(&f, "ok").unwrap();
+        let f_upper = rename_entry(&f, "Demo.txt").unwrap();
+        assert!(f_upper.exists());
+
+        let listed = list_directory(dir.path(), false, SortSpec::default()).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0].name, "归档文档");
+
+        delete_permanently(&[renamed.clone(), created2, f_upper]).unwrap();
+        assert!(!renamed.exists());
+    }
+}

@@ -1,0 +1,51 @@
+mod config;
+mod fs;
+mod macos;
+mod model;
+mod search;
+mod ui;
+
+use crate::config::{AppConfig, SessionState, index_cache_path};
+use crate::fs::{DirWatcher, TransferEngine};
+use crate::macos::{FileClipboard, IconCache, QuickLookController};
+use crate::search::GlobalIndex;
+use crate::ui::{AppServices, WorkspaceView, register_keybindings};
+use gpui::App;
+use gpui_platform::application;
+use parking_lot::RwLock;
+use std::sync::Arc;
+
+fn main() {
+    let config = AppConfig::load();
+    let index = GlobalIndex::new(
+        config.index_roots.clone(),
+        config.excluded_dirs.clone(),
+        index_cache_path(),
+    );
+    index.start();
+
+    let services = AppServices {
+        config: Arc::new(RwLock::new(config)),
+        index,
+        transfers: TransferEngine::new(),
+        watcher: DirWatcher::new(),
+        icons: IconCache::new(),
+        clipboard: Arc::new(FileClipboard::default()),
+        quick_look: Arc::new(QuickLookController::default()),
+    };
+
+    let session = SessionState::load();
+
+    application().run(move |cx: &mut App| {
+        register_keybindings(cx);
+        cx.activate(true);
+
+        if session.windows.is_empty() {
+            WorkspaceView::open_window(services.clone(), None, cx);
+        } else {
+            for win in session.windows.clone() {
+                WorkspaceView::open_window(services.clone(), Some(win), cx);
+            }
+        }
+    });
+}

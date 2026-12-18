@@ -1,0 +1,447 @@
+use crate::model::entry::{SortSpec, display_dir_title};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+pub type TabId = u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ViewMode {
+    #[default]
+    List,
+    Grid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SearchScope {
+    #[default]
+    Folder,
+    Global,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedSearch {
+    pub query: String,
+    pub scope: SearchScope,
+    pub base_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TabKind {
+    Directory(PathBuf),
+    Search(PinnedSearch),
+}
+
+#[derive(Debug, Clone)]
+pub struct TabState {
+    pub id: TabId,
+    pub pinned: bool,
+    pub kind: TabKind,
+    pub history: Vec<PathBuf>,
+    pub history_index: usize,
+    pub view_mode: ViewMode,
+    pub sort: SortSpec,
+    pub selected: HashSet<PathBuf>,
+    pub focus_index: Option<usize>,
+    pub anchor_index: Option<usize>,
+}
+
+impl TabState {
+    pub fn new_directory(id: TabId, path: PathBuf, view_mode: ViewMode) -> Self {
+        Self {
+            id,
+            pinned: false,
+            kind: TabKind::Directory(path.clone()),
+            history: vec![path],
+            history_index: 0,
+            view_mode,
+            sort: SortSpec::default(),
+            selected: HashSet::new(),
+            focus_index: None,
+            anchor_index: None,
+        }
+    }
+
+    pub fn new_search(id: TabId, search: PinnedSearch, view_mode: ViewMode) -> Self {
+        let base = search.base_dir.clone();
+        Self {
+            id,
+            pinned: false,
+            kind: TabKind::Search(search),
+            history: vec![base],
+            history_index: 0,
+            view_mode,
+            sort: SortSpec::default(),
+            selected: HashSet::new(),
+            focus_index: None,
+            anchor_index: None,
+        }
+    }
+
+    pub fn title(&self) -> String {
+        match &self.kind {
+            TabKind::Directory(path) => display_dir_title(path),
+            TabKind::Search(s) => format!("搜: {}", s.query),
+        }
+    }
+
+    pub fn current_dir(&self) -> &PathBuf {
+        match &self.kind {
+            TabKind::Directory(path) => path,
+            TabKind::Search(s) => &s.base_dir,
+        }
+    }
+
+    pub fn is_search_tab(&self) -> bool {
+        matches!(self.kind, TabKind::Search(_))
+    }
+
+    pub fn navigate(&mut self, next: PathBuf) {
+        if let TabKind::Directory(cur) = &self.kind
+            && *cur == next
+        {
+            return;
+        }
+        self.history.truncate(self.history_index + 1);
+        self.history.push(next.clone());
+        self.history_index = self.history.len() - 1;
+        self.kind = TabKind::Directory(next);
+        self.clear_selection();
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.history_index > 0
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.history_index + 1 < self.history.len()
+    }
+
+    pub fn go_back(&mut self) -> bool {
+        if !self.can_go_back() {
+            return false;
+        }
+        self.history_index -= 1;
+        let path = self.history[self.history_index].clone();
+        self.kind = TabKind::Directory(path);
+        self.clear_selection();
+        true
+    }
+
+    pub fn go_forward(&mut self) -> bool {
+        if !self.can_go_forward() {
+            return false;
+        }
+        self.history_index += 1;
+        let path = self.history[self.history_index].clone();
+        self.kind = TabKind::Directory(path);
+        self.clear_selection();
+        true
+    }
+
+    pub fn go_up(&mut self) -> bool {
+        let Some(parent) = self.current_dir().parent().map(PathBuf::from) else {
+            return false;
+        };
+        self.navigate(parent);
+        true
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.focus_index = None;
+        self.anchor_index = None;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TabBarModel {
+    pub tabs: Vec<TabState>,
+    pub active_id: TabId,
+    pub closed_stack: Vec<TabState>,
+    next_id: TabId,
+}
+
+impl TabBarModel {
+    pub fn new(initial_dir: PathBuf, default_view: ViewMode) -> Self {
+        let first = TabState::new_directory(1, initial_dir, default_view);
+        Self {
+            tabs: vec![first],
+            active_id: 1,
+            closed_stack: Vec::new(),
+            next_id: 2,
+        }
+    }
+
+    pub fn from_restored(mut tabs: Vec<TabState>, active_index: usize) -> Option<Self> {
+        if tabs.is_empty() {
+            return None;
+        }
+        let mut next_id = 1;
+        for tab in &mut tabs {
+            tab.id = next_id;
+            next_id += 1;
+        }
+        let mut model = Self {
+            active_id: tabs[active_index.min(tabs.len() - 1)].id,
+            tabs,
+            closed_stack: Vec::new(),
+            next_id,
+        };
+        model.normalize_pin_order();
+        Some(model)
+    }
+
+    pub fn active(&self) -> &TabState {
+        self.tabs
+            .iter()
+            .find(|t| t.id == self.active_id)
+            .unwrap_or(&self.tabs[0])
+    }
+
+    pub fn active_mut(&mut self) -> &mut TabState {
+        let id = self.active_id;
+        if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
+            &mut self.tabs[idx]
+        } else {
+            &mut self.tabs[0]
+        }
+    }
+
+    pub fn active_index(&self) -> usize {
+        self.tabs
+            .iter()
+            .position(|t| t.id == self.active_id)
+            .unwrap_or(0)
+    }
+
+    pub fn open_directory_tab(&mut self, path: PathBuf, view_mode: ViewMode, activate: bool) -> TabId {
+        let id = self.next_id;
+        self.next_id += 1;
+        let tab = TabState::new_directory(id, path, view_mode);
+        let insert_at = self.active_index() + 1;
+        let pinned_end = self.pinned_count();
+        let pos = insert_at.max(pinned_end).min(self.tabs.len());
+        self.tabs.insert(pos, tab);
+        if activate {
+            self.active_id = id;
+        }
+        id
+    }
+
+    pub fn open_search_tab(&mut self, search: PinnedSearch, view_mode: ViewMode) -> TabId {
+        let id = self.next_id;
+        self.next_id += 1;
+        let tab = TabState::new_search(id, search, view_mode);
+        let pos = (self.active_index() + 1)
+            .max(self.pinned_count())
+            .min(self.tabs.len());
+        self.tabs.insert(pos, tab);
+        self.active_id = id;
+        id
+    }
+
+    pub fn duplicate_tab(&mut self, id: TabId) -> Option<TabId> {
+        let idx = self.tabs.iter().position(|t| t.id == id)?;
+        let mut cloned = self.tabs[idx].clone();
+        let new_id = self.next_id;
+        self.next_id += 1;
+        cloned.id = new_id;
+        cloned.pinned = false;
+        let pos = (idx + 1).max(self.pinned_count()).min(self.tabs.len());
+        self.tabs.insert(pos, cloned);
+        self.active_id = new_id;
+        Some(new_id)
+    }
+
+    /// 关闭标签页。Pinned 标签受 Cmd+W 保护（force=false 时不关闭）。
+    /// 返回 false 表示只剩最后一个标签或受保护未关闭。
+    pub fn close_tab(&mut self, id: TabId, force: bool) -> bool {
+        if self.tabs.len() <= 1 {
+            return false;
+        }
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
+            return false;
+        };
+        if self.tabs[idx].pinned && !force {
+            return false;
+        }
+        let removed = self.tabs.remove(idx);
+        self.closed_stack.push(removed);
+        if self.closed_stack.len() > 50 {
+            self.closed_stack.remove(0);
+        }
+        if self.active_id == id {
+            let next_idx = idx.min(self.tabs.len() - 1);
+            self.active_id = self.tabs[next_idx].id;
+        }
+        true
+    }
+
+    pub fn close_other_tabs(&mut self, keep_id: TabId) {
+        let mut removed = Vec::new();
+        self.tabs.retain(|t| {
+            if t.id == keep_id || t.pinned {
+                true
+            } else {
+                removed.push(t.clone());
+                false
+            }
+        });
+        self.closed_stack.extend(removed);
+        self.active_id = keep_id;
+    }
+
+    pub fn close_tabs_to_right(&mut self, id: TabId) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let mut i = idx + 1;
+        while i < self.tabs.len() {
+            if self.tabs[i].pinned {
+                i += 1;
+            } else {
+                let removed = self.tabs.remove(i);
+                self.closed_stack.push(removed);
+            }
+        }
+        if !self.tabs.iter().any(|t| t.id == self.active_id) {
+            self.active_id = id;
+        }
+    }
+
+    pub fn reopen_closed_tab(&mut self) -> Option<TabId> {
+        let mut tab = self.closed_stack.pop()?;
+        let id = self.next_id;
+        self.next_id += 1;
+        tab.id = id;
+        tab.pinned = false;
+        self.tabs.push(tab);
+        self.active_id = id;
+        Some(id)
+    }
+
+    pub fn toggle_pin(&mut self, id: TabId) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+            tab.pinned = !tab.pinned;
+            self.normalize_pin_order();
+        }
+    }
+
+    /// 拖拽重排（保持固定标签组在左、普通标签组在右）
+    pub fn move_tab(&mut self, from_id: TabId, to_id: TabId) {
+        if from_id == to_id {
+            return;
+        }
+        let Some(from_idx) = self.tabs.iter().position(|t| t.id == from_id) else {
+            return;
+        };
+        let Some(to_idx) = self.tabs.iter().position(|t| t.id == to_id) else {
+            return;
+        };
+        if self.tabs[from_idx].pinned != self.tabs[to_idx].pinned {
+            return;
+        }
+        let tab = self.tabs.remove(from_idx);
+        let insert_idx = self.tabs.iter().position(|t| t.id == to_id).unwrap_or(self.tabs.len());
+        let final_idx = if from_idx < to_idx {
+            (insert_idx + 1).min(self.tabs.len())
+        } else {
+            insert_idx
+        };
+        self.tabs.insert(final_idx, tab);
+    }
+
+    pub fn activate(&mut self, id: TabId) {
+        if self.tabs.iter().any(|t| t.id == id) {
+            self.active_id = id;
+        }
+    }
+
+    pub fn activate_slot(&mut self, slot_1_based: usize) {
+        if slot_1_based == 0 || self.tabs.is_empty() {
+            return;
+        }
+        let idx = if slot_1_based == 9 {
+            self.tabs.len() - 1
+        } else {
+            (slot_1_based - 1).min(self.tabs.len() - 1)
+        };
+        self.active_id = self.tabs[idx].id;
+    }
+
+    pub fn activate_next(&mut self) {
+        let next = (self.active_index() + 1) % self.tabs.len();
+        self.active_id = self.tabs[next].id;
+    }
+
+    pub fn activate_prev(&mut self) {
+        let prev = (self.active_index() + self.tabs.len() - 1) % self.tabs.len();
+        self.active_id = self.tabs[prev].id;
+    }
+
+    pub fn pinned_count(&self) -> usize {
+        self.tabs.iter().filter(|t| t.pinned).count()
+    }
+
+    fn normalize_pin_order(&mut self) {
+        let mut pinned = Vec::new();
+        let mut normal = Vec::new();
+        for t in self.tabs.drain(..) {
+            if t.pinned {
+                pinned.push(t);
+            } else {
+                normal.push(t);
+            }
+        }
+        self.tabs.extend(pinned);
+        self.tabs.extend(normal);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_history_back_forward_and_truncate() {
+        let mut tab = TabState::new_directory(1, PathBuf::from("/a"), ViewMode::List);
+        tab.navigate(PathBuf::from("/a/b"));
+        tab.navigate(PathBuf::from("/a/b/c"));
+        assert!(tab.go_back());
+        assert_eq!(tab.current_dir(), &PathBuf::from("/a/b"));
+        assert!(tab.can_go_forward());
+
+        // 从中间节点导航到新目录会截断 forward 栈
+        tab.navigate(PathBuf::from("/a/d"));
+        assert!(!tab.can_go_forward());
+        assert!(tab.go_back());
+        assert_eq!(tab.current_dir(), &PathBuf::from("/a/b"));
+        assert!(tab.go_forward());
+        assert_eq!(tab.current_dir(), &PathBuf::from("/a/d"));
+    }
+
+    #[test]
+    fn pin_protection_and_reopen_closed_tab() {
+        let mut bar = TabBarModel::new(PathBuf::from("/home"), ViewMode::List);
+        let t1 = bar.active_id;
+        let t2 = bar.open_directory_tab(PathBuf::from("/tmp"), ViewMode::List, true);
+        let t3 = bar.open_directory_tab(PathBuf::from("/var"), ViewMode::List, true);
+
+        // Pin t2 后自动挪到最左侧且受 Cmd+W 保护
+        bar.toggle_pin(t2);
+        assert_eq!(bar.tabs[0].id, t2);
+        assert!(!bar.close_tab(t2, false));
+
+        // 关闭 t3 后可以恢复
+        assert!(bar.close_tab(t3, false));
+        assert_eq!(bar.tabs.len(), 2);
+        let reopened = bar.reopen_closed_tab().unwrap();
+        assert_eq!(bar.active_id, reopened);
+        assert_eq!(bar.active().current_dir(), &PathBuf::from("/var"));
+
+        // 拖拽重排普通标签
+        bar.move_tab(reopened, t1);
+        assert_eq!(bar.tabs[1].id, reopened);
+    }
+}
