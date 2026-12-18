@@ -300,9 +300,14 @@ fn execute_transfer(
             }),
         );
 
+        // 区分「已完成提交（不可回滚）」与「未提交/中断（应回滚备份）」，避免移动已原子提交后被迟到的取消信号误删唯一源文件
+        let mut committed = false;
         let transfer_res: Result<()> = match op {
             TransferOp::Move => match std::fs::rename(src, &target) {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    committed = true;
+                    Ok(())
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
                     // 仅在真正跨卷（EXDEV）时回退复制+删除，权限错误等直接上抛避免留下孤立副本
                     total_bytes = total_bytes.saturating_add(compute_size(src));
@@ -324,6 +329,11 @@ fn execute_transfer(
                         if cancel.load(Ordering::Relaxed) {
                             return Ok(());
                         }
+                        // 先删除备份确认目标落定，再删源文件，避免源已删后被回滚误删目标
+                        if let Some(backup) = overwrite_backup.take() {
+                            let _ = remove_path_any(&backup);
+                        }
+                        committed = true;
                         remove_path_any(src)?;
                         Ok(())
                     })
@@ -343,20 +353,27 @@ fn execute_transfer(
                 &item_name,
                 idx,
                 total_items,
-            ),
+            )
+            .map(|()| {
+                if !cancel.load(Ordering::Relaxed) {
+                    committed = true;
+                }
+            }),
         };
 
-        let failed_or_canceled = transfer_res.is_err() || cancel.load(Ordering::Relaxed);
-        if failed_or_canceled {
+        if committed {
             if let Some(backup) = overwrite_backup {
-                // 清理半成品并恢复原有目标文件
+                let _ = remove_path_any(&backup);
+            }
+            transfer_res?;
+        } else {
+            if let Some(backup) = overwrite_backup {
+                // 仅对尚未提交的半成品清理并恢复原有目标文件
                 let _ = remove_path_any(&target);
                 let _ = std::fs::rename(&backup, &target);
             }
             transfer_res?;
             return Ok(true);
-        } else if let Some(backup) = overwrite_backup {
-            let _ = remove_path_any(&backup);
         }
     }
 

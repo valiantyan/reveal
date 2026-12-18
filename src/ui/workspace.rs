@@ -437,7 +437,13 @@ impl WorkspaceView {
 
                     let mut need_refresh = false;
                     let active_dir = this.tab_bar.active().current_dir().clone();
-                    let active_dir_canon = std::fs::canonicalize(&active_dir).ok();
+                    // 仅在真正收到事件时才调用 canonicalize，避免 120ms 空闲轮询触发磁盘 I/O
+                    let active_dir_canon = if !dirty_dirs.is_empty() || !transfer_events.is_empty()
+                    {
+                        std::fs::canonicalize(&active_dir).ok()
+                    } else {
+                        None
+                    };
 
                     for ev in transfer_events {
                         changed = true;
@@ -446,6 +452,8 @@ impl WorkspaceView {
                                 this.active_transfers.insert(prog.job_id, prog);
                             }
                             TransferEvent::Conflict(prompt) => {
+                                this.renaming_path = None;
+                                this.editing_path = false;
                                 this.conflict_queue.push_back(prompt);
                             }
                             TransferEvent::Finished {
@@ -655,14 +663,22 @@ impl WorkspaceView {
         self.save_session();
     }
 
+    fn exit_search_tab_to_dir(&mut self, cx: &mut Context<Self>) {
+        let base = self.tab_bar.active().current_dir().clone();
+        // 直接把当前搜索 Tab 原地还原为 base_dir，避免向 history 压入重复的 base_dir 记录
+        self.tab_bar.active_mut().kind = TabKind::Directory(base);
+        self.tab_bar.active_mut().clear_selection();
+        self.reload_active_tab(cx);
+        self.sync_watched_dirs();
+        self.save_session();
+    }
+
     fn trigger_search(&mut self, raw: String, cx: &mut Context<Self>) {
         if raw.trim().is_empty() {
             self.invalidate_pending_search();
             self.search_results = None;
             if self.tab_bar.active().is_search_tab() {
-                let fallback = self.tab_bar.active().current_dir().clone();
-                self.tab_bar.active_mut().navigate(fallback);
-                self.reload_active_tab(cx);
+                self.exit_search_tab_to_dir(cx);
             } else {
                 cx.notify();
             }
@@ -752,11 +768,7 @@ impl WorkspaceView {
         self.search_results = None;
         self.search_input.update(cx, |i, cx| i.set_value("", cx));
         if self.tab_bar.active().is_search_tab() {
-            let base = self.tab_bar.active().current_dir().clone();
-            self.tab_bar.active_mut().navigate(base);
-            self.reload_active_tab(cx);
-            self.sync_watched_dirs();
-            self.save_session();
+            self.exit_search_tab_to_dir(cx);
         } else {
             cx.notify();
         }
@@ -916,6 +928,8 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.context_menu = None;
+        self.renaming_path = None;
+        self.editing_path = false;
         window.focus(&self.focus_handle, cx);
         if ev.click_count >= 2 {
             self.navigate_to(path, ev.modifiers.platform, cx);
@@ -933,6 +947,8 @@ impl WorkspaceView {
         ev: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
+        self.renaming_path = None;
+        self.editing_path = false;
         if !self.tab_bar.active().selected.contains(&path) {
             self.select_index(idx, false, false, cx);
         }
@@ -1304,24 +1320,18 @@ impl WorkspaceView {
         self.paste_with_mode(true, cx);
     }
 
-    pub(crate) fn on_trash_selected(
-        &mut self,
-        _: &TrashSelected,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let selected = self.selected_paths();
-        if selected.is_empty() {
+    fn trash_paths_async(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
             return;
         }
-        let n = selected.len();
+        let n = paths.len();
         let index = Arc::clone(&self.services.index);
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    move_to_trash(&selected)?;
-                    for p in &selected {
+                    move_to_trash(&paths)?;
+                    for p in &paths {
                         index.remove_path(p);
                     }
                     Ok::<(), anyhow::Error>(())
@@ -1336,6 +1346,16 @@ impl WorkspaceView {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn on_trash_selected(
+        &mut self,
+        _: &TrashSelected,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.selected_paths();
+        self.trash_paths_async(selected, cx);
     }
 
     fn on_permanent_delete(
@@ -1408,6 +1428,10 @@ impl WorkspaceView {
     fn on_escape(&mut self, _: &EscapeAction, window: &mut Window, cx: &mut Context<Self>) {
         if self.context_menu.is_some() {
             self.context_menu = None;
+        } else if self.renaming_path.is_some() || self.editing_path {
+            self.renaming_path = None;
+            self.editing_path = false;
+            window.focus(&self.focus_handle, cx);
         } else if let Some(prompt) = self.conflict_queue.pop_front() {
             let _ = prompt.responder.send(crate::fs::ConflictResolution {
                 action: crate::fs::ConflictAction::Skip,
@@ -2025,6 +2049,7 @@ impl WorkspaceView {
                            label: String,
                            path: PathBuf,
                            active: bool,
+                           is_trash: bool,
                            cx: &mut Context<Self>| {
             let drop_dir = path.clone();
             div()
@@ -2060,12 +2085,17 @@ impl WorkspaceView {
                         .text_color(colors.selection_text)
                 })
                 .on_drop(cx.listener(move |this, drag: &DraggedFiles, window, cx| {
-                    let op = if window.modifiers().alt {
-                        TransferOp::Copy
+                    if is_trash {
+                        // 拖放到废纸篓走 macOS 原生 Trash API，支持放回原处与外接卷
+                        this.trash_paths_async(drag.paths.as_ref().clone(), cx);
                     } else {
-                        TransferOp::Move
-                    };
-                    this.submit_transfer(op, drag.paths.as_ref().clone(), drop_dir.clone());
+                        let op = if window.modifiers().alt {
+                            TransferOp::Copy
+                        } else {
+                            TransferOp::Move
+                        };
+                        this.submit_transfer(op, drag.paths.as_ref().clone(), drop_dir.clone());
+                    }
                     cx.notify();
                 }))
                 .child(icon)
@@ -2085,7 +2115,7 @@ impl WorkspaceView {
             .map(|(i, p)| {
                 let label = crate::model::entry::display_dir_title(&p);
                 let active = p == active_dir;
-                render_item(format!("fav-{i}"), "📁", label, p, active, cx)
+                render_item(format!("fav-{i}"), "📁", label, p, active, false, cx)
             })
             .collect();
 
@@ -2101,6 +2131,7 @@ impl WorkspaceView {
                     v.name.clone(),
                     v.path.clone(),
                     active,
+                    false,
                     cx,
                 )
             })
@@ -2156,6 +2187,7 @@ impl WorkspaceView {
                             "废纸篓".into(),
                             tpath,
                             active,
+                            true,
                             cx,
                         ))
                     }),
@@ -2780,6 +2812,12 @@ impl WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 冲突确认或永久删除弹窗打开时收回焦点，防止隐藏在背后的 TextInput 继续吞掉按键
+        if (!self.conflict_queue.is_empty() || self.confirm_perm_delete.is_some())
+            && !self.focus_handle.is_focused(window)
+        {
+            window.focus(&self.focus_handle, cx);
+        }
         let colors = ThemeColors::resolve(self.theme_mode, window.appearance());
 
         for input in [

@@ -53,7 +53,7 @@ impl FileClipboard {
         }
     }
 
-    /// 读取待粘贴的文件列表和意图（一旦系统剪贴板被其他应用覆写为文本等，立即失效内部记录）
+    /// 读取待粘贴的文件列表和意图（一旦系统剪贴板被其他应用覆写即失效；剪切多文件部分消失仍保持 Cut）
     pub fn read(&self, force_move: bool) -> Option<(ClipboardIntent, Vec<PathBuf>)> {
         let internal = self.sync_and_get_internal();
         let sys_files = read_files_from_system_pasteboard();
@@ -62,7 +62,7 @@ impl FileClipboard {
             let intent = if force_move {
                 ClipboardIntent::Cut
             } else if let Some(ref inner) = internal
-                && inner.paths == sys_files
+                && sys_files.iter().all(|p| inner.paths.contains(p))
             {
                 inner.intent
             } else {
@@ -71,15 +71,22 @@ impl FileClipboard {
             return Some((intent, sys_files));
         }
 
-        // 仅当系统剪贴板 changeCount 未变化（例如测试环境无系统剪贴板写入）时允许回退内部记录
-        internal.map(|c| {
-            let intent = if force_move {
-                ClipboardIntent::Cut
-            } else {
-                c.intent
-            };
-            (intent, c.paths)
-        })
+        // macOS 上若系统剪贴板无有效文件，说明剪贴板内文件已全部失效或非文件，不回退旧记录
+        #[cfg(target_os = "macos")]
+        {
+            None
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            internal.map(|c| {
+                let intent = if force_move {
+                    ClipboardIntent::Cut
+                } else {
+                    c.intent
+                };
+                (intent, c.paths)
+            })
+        }
     }
 
     /// 执行移动粘贴（含 ⌘X→⌘V 与 ⌘C→⌘⌥V）后统一清空内部记录与系统剪贴板，防止重复粘贴并发冲突

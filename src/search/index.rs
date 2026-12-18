@@ -288,41 +288,34 @@ impl GlobalIndex {
     }
 
     pub fn upsert_path(&self, path: &Path) {
-        // 仅收录位于已配置索引根目录之下的子路径（同时兼容 macOS FSEvents 规范化路径如 /private/tmp）
-        let in_indexed_roots = {
-            let roots = self.roots.read();
-            let path_canon = std::fs::canonicalize(path).ok();
-            roots.iter().any(|r| {
-                if path != r && path.starts_with(r) {
-                    return true;
-                }
-                if let (Some(pc), Ok(rc)) = (&path_canon, std::fs::canonicalize(r)) {
-                    return pc != &rc && pc.starts_with(&rc);
-                }
-                false
-            })
-        };
-        if !in_indexed_roots {
+        let canonical = canonicalize_path_best_effort(path);
+        // 统一规范化根路径与事件路径，避免 /tmp 与 /private/tmp 产生重复条目或漏删
+        let norm_roots = normalize_roots(&self.roots.read());
+        if !norm_roots
+            .iter()
+            .any(|r| canonical != *r && canonical.starts_with(r))
+        {
             return;
         }
         let excluded = self.excluded.read().clone();
-        if is_excluded(path, &excluded) {
+        let matcher = ExcludedMatcher::new(&excluded);
+        if matcher.is_excluded(&canonical) {
             return;
         }
-        if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if let Ok(meta) = std::fs::symlink_metadata(&canonical) {
             let is_dir = meta.is_dir();
             let size = if is_dir { 0 } else { meta.len() };
             let entry = IndexedEntry::from_path_and_meta(
-                path.to_path_buf(),
+                canonical.clone(),
                 is_dir,
                 size,
                 meta.modified().ok(),
             );
 
             // 若为新增或改名后的非空目录，同时扫描补录其子树文件，避免整个子树从全局搜索消失
-            let is_new_dir = is_dir && !self.data.read().path_to_idx.contains_key(path);
+            let is_new_dir = is_dir && !self.data.read().path_to_idx.contains_key(&canonical);
             let subtree = if is_new_dir {
-                scan_roots(&[path.to_path_buf()], &excluded)
+                scan_roots(std::slice::from_ref(&canonical), &excluded)
             } else {
                 Vec::new()
             };
@@ -339,15 +332,20 @@ impl GlobalIndex {
     }
 
     pub fn remove_path(&self, path: &Path) {
+        let canonical = canonicalize_path_best_effort(path);
         let mut guard = self.data.write();
-        let Some(&idx) = guard.path_to_idx.get(path) else {
+        let key = if guard.path_to_idx.contains_key(&canonical) {
+            canonical
+        } else if guard.path_to_idx.contains_key(path) {
+            path.to_path_buf()
+        } else {
             return;
         };
-        let is_dir = guard.entries[idx].is_dir;
+        let is_dir = guard.entries[guard.path_to_idx[&key]].is_dir;
         if is_dir {
-            guard.remove_prefix(path);
+            guard.remove_prefix(&key);
         } else {
-            guard.remove(path);
+            guard.remove(&key);
         }
         let count = guard.entries.len();
         drop(guard);
@@ -387,10 +385,11 @@ impl GlobalIndex {
 
     fn handle_fs_event(&self, event: Event) {
         let excluded = self.excluded.read().clone();
+        let matcher = ExcludedMatcher::new(&excluded);
         match event.kind {
             EventKind::Remove(_) => {
                 for path in event.paths {
-                    if is_excluded(&path, &excluded) {
+                    if matcher.is_excluded(&path) {
                         continue;
                     }
                     self.remove_path(&path);
@@ -398,10 +397,10 @@ impl GlobalIndex {
             }
             EventKind::Create(_) | EventKind::Modify(_) => {
                 for path in event.paths {
-                    if is_excluded(&path, &excluded) {
+                    if matcher.is_excluded(&path) {
                         continue;
                     }
-                    if path.exists() {
+                    if std::fs::symlink_metadata(&path).is_ok() {
                         self.upsert_path(&path);
                     } else {
                         self.remove_path(&path);
@@ -519,16 +518,76 @@ pub fn scan_roots(roots: &[PathBuf], excluded: &[String]) -> Vec<IndexedEntry> {
     scan_roots_cancellable(roots, excluded, &dummy_gen, 1).unwrap_or_default()
 }
 
+fn canonicalize_path_best_effort(path: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return c;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(pc) = std::fs::canonicalize(parent)
+    {
+        return pc.join(name);
+    }
+    path.to_path_buf()
+}
+
 fn normalize_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
-    let mut sorted = roots.to_vec();
+    let mut sorted: Vec<PathBuf> = roots
+        .iter()
+        .map(|p| canonicalize_path_best_effort(p))
+        .collect();
     sorted.sort_by_key(|p| p.components().count());
     let mut deduped: Vec<PathBuf> = Vec::with_capacity(sorted.len());
     for root in sorted {
-        if !deduped.iter().any(|existing| root == *existing || root.starts_with(existing)) {
+        if !deduped
+            .iter()
+            .any(|existing| root == *existing || root.starts_with(existing))
+        {
             deduped.push(root);
         }
     }
     deduped
+}
+
+/// 预编译排除规则，遍历热路径零堆分配比较 OsStr 路径段
+struct ExcludedMatcher {
+    rules: Vec<Vec<std::ffi::OsString>>,
+}
+
+impl ExcludedMatcher {
+    fn new(excluded: &[String]) -> Self {
+        let rules = excluded
+            .iter()
+            .filter_map(|r| {
+                let parts: Vec<std::ffi::OsString> = r
+                    .trim()
+                    .trim_matches('/')
+                    .split('/')
+                    .filter(|p| !p.is_empty())
+                    .map(std::ffi::OsString::from)
+                    .collect();
+                if parts.is_empty() { None } else { Some(parts) }
+            })
+            .collect();
+        Self { rules }
+    }
+
+    fn is_excluded(&self, path: &Path) -> bool {
+        if self.rules.is_empty() {
+            return false;
+        }
+        let comps: smallvec::SmallVec<[&std::ffi::OsStr; 16]> =
+            path.components().map(|c| c.as_os_str()).collect();
+        for rule in &self.rules {
+            if comps.len() >= rule.len()
+                && comps
+                    .windows(rule.len())
+                    .any(|w| w.iter().zip(rule).all(|(a, b)| *a == b.as_os_str()))
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 fn scan_roots_cancellable(
@@ -538,23 +597,22 @@ fn scan_roots_cancellable(
     expected_gen: u64,
 ) -> Option<Vec<IndexedEntry>> {
     let mut results = Vec::with_capacity(16_384);
-    let excluded_arc = Arc::new(excluded.to_vec());
+    let matcher = Arc::new(ExcludedMatcher::new(excluded));
 
     for root in normalize_roots(roots) {
         if !root.exists() {
             continue;
         }
-        let ex = Arc::clone(&excluded_arc);
+        let m = Arc::clone(&matcher);
         let walker = WalkDir::new(&root)
             .skip_hidden(false)
             .follow_links(false)
             .process_read_dir(move |_depth, _path, _state, children| {
-                for child in children.iter_mut().flatten() {
-                    let p = child.path();
-                    if is_excluded(&p, &ex) {
-                        child.read_children = None;
-                    }
-                }
+                // 在读取目录项阶段直接剔除匹配排除规则的子项（既不下降也不产出），避免二次校验
+                children.retain(|child_res| match child_res {
+                    Ok(child) => !m.is_excluded(&child.path()),
+                    Err(_) => false,
+                });
             });
 
         for (step, entry) in walker.into_iter().flatten().enumerate() {
@@ -562,7 +620,7 @@ fn scan_roots_cancellable(
                 return None;
             }
             let path = entry.path();
-            if path == root || is_excluded(&path, &excluded_arc) {
+            if path == root {
                 continue;
             }
             let is_dir = entry.file_type().is_dir();
@@ -576,30 +634,9 @@ fn scan_roots_cancellable(
     Some(results)
 }
 
+#[cfg(test)]
 pub fn is_excluded(path: &Path, excluded: &[String]) -> bool {
-    let comps: Vec<String> = path
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    for rule in excluded {
-        let rule = rule.trim().trim_matches('/');
-        if rule.is_empty() {
-            continue;
-        }
-        let rule_parts: Vec<&str> = rule.split('/').filter(|p| !p.is_empty()).collect();
-        if rule_parts.is_empty() {
-            continue;
-        }
-        // 按连续路径段精确匹配，避免 `a/b` 子串误命中 `foo_a/bar_b`
-        if comps.len() >= rule_parts.len()
-            && comps
-                .windows(rule_parts.len())
-                .any(|w| w.iter().zip(&rule_parts).all(|(a, b)| a == b))
-        {
-            return true;
-        }
-    }
-    false
+    ExcludedMatcher::new(excluded).is_excluded(path)
 }
 
 pub fn save_snapshot(path: &Path, entries: &[IndexedEntry], gen_id: u64) -> Result<()> {
@@ -669,7 +706,10 @@ mod tests {
         index.upsert_path(&new_dir);
         let after_rename = index.search(&SearchQuery::parse("tab_bar"), 10, &cancel);
         assert_eq!(after_rename.hits.len(), 1);
-        assert_eq!(after_rename.hits[0].entry.path, new_dir.join("tab_bar.rs"));
+        assert_eq!(
+            after_rename.hits[0].entry.path,
+            canonicalize_path_best_effort(&new_dir.join("tab_bar.rs"))
+        );
 
         // 无 `/` 时不匹配父路径名 "workspace"，显式含 `/` 时才按路径匹配
         let by_name_only = index.search(&SearchQuery::parse("workspace"), 10, &cancel);
