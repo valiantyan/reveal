@@ -177,9 +177,14 @@ impl WorkspaceView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
+                                    let prev_active = this.tab_bar.active_id;
                                     this.tab_bar.close_other_tabs(tab_id);
                                     this.context_menu = None;
-                                    this.reload_active_tab(cx);
+                                    if this.tab_bar.active_id != prev_active {
+                                        this.reload_active_tab(cx);
+                                    } else {
+                                        cx.notify();
+                                    }
                                     this.sync_watched_dirs();
                                     this.save_session();
                                 }),
@@ -189,9 +194,14 @@ impl WorkspaceView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
+                                    let prev_active = this.tab_bar.active_id;
                                     this.tab_bar.close_tabs_to_right(tab_id);
                                     this.context_menu = None;
-                                    this.reload_active_tab(cx);
+                                    if this.tab_bar.active_id != prev_active {
+                                        this.reload_active_tab(cx);
+                                    } else {
+                                        cx.notify();
+                                    }
                                     this.sync_watched_dirs();
                                     this.save_session();
                                 }),
@@ -557,8 +567,9 @@ impl WorkspaceView {
                                         .cursor_pointer()
                                         .on_mouse_down(
                                             MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
+                                            cx.listener(|this, _, window, cx| {
                                                 this.confirm_perm_delete = None;
+                                                window.focus(&this.focus_handle, cx);
                                                 cx.notify();
                                             }),
                                         )
@@ -683,8 +694,9 @@ impl WorkspaceView {
                                         .hover(|s| s.bg(colors.row_hover_bg))
                                         .on_mouse_down(
                                             MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
+                                            cx.listener(|this, _, window, cx| {
                                                 this.show_settings = false;
+                                                window.focus(&this.focus_handle, cx);
                                                 cx.notify();
                                             }),
                                         )

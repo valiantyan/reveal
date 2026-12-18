@@ -252,7 +252,9 @@ impl GlobalIndex {
         std::thread::Builder::new()
             .name("reveal-index-scan".into())
             .spawn(move || {
-                this.rebuild_blocking();
+                if this.rebuild_blocking() {
+                    this.start_fs_watcher();
+                }
             })
             .ok();
     }
@@ -286,10 +288,19 @@ impl GlobalIndex {
     }
 
     pub fn upsert_path(&self, path: &Path) {
-        // 仅收录位于已配置索引根目录之下的子路径（排除根目录自身及未索引目录）
+        // 仅收录位于已配置索引根目录之下的子路径（同时兼容 macOS FSEvents 规范化路径如 /private/tmp）
         let in_indexed_roots = {
             let roots = self.roots.read();
-            roots.iter().any(|r| path != r && path.starts_with(r))
+            let path_canon = std::fs::canonicalize(path).ok();
+            roots.iter().any(|r| {
+                if path != r && path.starts_with(r) {
+                    return true;
+                }
+                if let (Some(pc), Ok(rc)) = (&path_canon, std::fs::canonicalize(r)) {
+                    return pc != &rc && pc.starts_with(&rc);
+                }
+                false
+            })
         };
         if !in_indexed_roots {
             return;
@@ -566,19 +577,24 @@ fn scan_roots_cancellable(
 }
 
 pub fn is_excluded(path: &Path, excluded: &[String]) -> bool {
-    let path_str = path.to_string_lossy();
+    let comps: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
     for rule in excluded {
         let rule = rule.trim().trim_matches('/');
         if rule.is_empty() {
             continue;
         }
-        if rule.contains('/') {
-            if path_str.contains(rule) {
-                return true;
-            }
-        } else if path
-            .components()
-            .any(|c| c.as_os_str().to_string_lossy() == rule)
+        let rule_parts: Vec<&str> = rule.split('/').filter(|p| !p.is_empty()).collect();
+        if rule_parts.is_empty() {
+            continue;
+        }
+        // 按连续路径段精确匹配，避免 `a/b` 子串误命中 `foo_a/bar_b`
+        if comps.len() >= rule_parts.len()
+            && comps
+                .windows(rule_parts.len())
+                .any(|w| w.iter().zip(&rule_parts).all(|(a, b)| a == b))
         {
             return true;
         }
@@ -668,6 +684,16 @@ mod tests {
         std::fs::write(&outside, "outside").unwrap();
         index.upsert_path(&outside);
         assert_eq!(index.entry_count(), before);
+
+        // 连续路径段排除校验：Library/Caches 命中真实段，不误伤 MyLibrary/CachesDemo
+        assert!(is_excluded(
+            Path::new("/Users/a/Library/Caches/foo"),
+            &["Library/Caches".into()]
+        ));
+        assert!(!is_excluded(
+            Path::new("/Users/a/MyLibrary/CachesDemo/foo"),
+            &["Library/Caches".into()]
+        ));
 
         // 父子重叠根路径去重：不会写入重复条目，删除后无幽灵残留
         let overlap_index = GlobalIndex::new(

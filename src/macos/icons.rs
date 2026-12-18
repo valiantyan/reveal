@@ -30,22 +30,17 @@ impl IconCache {
         self.icons.lock().get(&key).cloned()
     }
 
-    pub fn is_icon_inflight(&self, path: &Path, is_dir: bool) -> bool {
-        let key = icon_cache_key(path, is_dir);
-        self.inflight_icons.lock().contains(&key)
-    }
-
-    pub fn load_icon_if_needed(&self, path: &Path, is_dir: bool) -> bool {
+    /// 原子登记后台图标加载任务，避免连续渲染帧内重复派发同一 `.app` 的加载任务
+    pub fn begin_icon_load(&self, path: &Path, is_dir: bool) -> bool {
         let key = icon_cache_key(path, is_dir);
         if self.icons.lock().contains_key(&key) {
             return false;
         }
-        {
-            let mut inflight = self.inflight_icons.lock();
-            if !inflight.insert(key.clone()) {
-                return false;
-            }
-        }
+        self.inflight_icons.lock().insert(key)
+    }
+
+    pub fn finish_icon_load(&self, path: &Path, is_dir: bool) -> bool {
+        let key = icon_cache_key(path, is_dir);
         let result = load_macos_icon_render_image(path, 32).map(Arc::new);
         let loaded = result.is_some();
         {
@@ -77,16 +72,15 @@ impl IconCache {
         self.thumbnails.lock().get(path).cloned()
     }
 
-    pub fn load_thumbnail_if_needed(&self, path: &Path) -> bool {
+    /// 原子登记后台缩略图解码任务，避免多次重绘重复派发同一图片的解码任务
+    pub fn begin_thumbnail_load(&self, path: &Path) -> bool {
         if self.thumbnails.lock().contains_key(path) {
             return false;
         }
-        {
-            let mut inflight = self.inflight_thumbs.lock();
-            if !inflight.insert(path.to_path_buf()) {
-                return false;
-            }
-        }
+        self.inflight_thumbs.lock().insert(path.to_path_buf())
+    }
+
+    pub fn finish_thumbnail_load(&self, path: &Path) -> bool {
         let result = decode_thumbnail(path, 160).map(Arc::new);
         let loaded = result.is_some();
         {
@@ -98,10 +92,6 @@ impl IconCache {
         }
         self.inflight_thumbs.lock().remove(path);
         loaded
-    }
-
-    pub fn is_thumbnail_inflight(&self, path: &Path) -> bool {
-        self.inflight_thumbs.lock().contains(path)
     }
 }
 
@@ -221,13 +211,17 @@ mod tests {
         let img_path = dir.path().join("sample.png");
         let img = image::RgbaImage::from_pixel(32, 32, image::Rgba([255, 0, 0, 255]));
         img.save(&img_path).unwrap();
-        assert!(cache.load_thumbnail_if_needed(&img_path));
+        assert!(cache.begin_thumbnail_load(&img_path));
+        assert!(!cache.begin_thumbnail_load(&img_path), "进行中的任务不得重复派发");
+        assert!(cache.finish_thumbnail_load(&img_path));
         assert!(matches!(cache.lookup_thumbnail(&img_path), Some(Some(_))));
 
         // 损坏图片应写入失败负缓存，后续不再重复读盘解码
         let bad_img = dir.path().join("corrupt.png");
         std::fs::write(&bad_img, b"not-a-png").unwrap();
-        assert!(!cache.load_thumbnail_if_needed(&bad_img));
+        assert!(cache.begin_thumbnail_load(&bad_img));
+        assert!(!cache.finish_thumbnail_load(&bad_img));
         assert!(matches!(cache.lookup_thumbnail(&bad_img), Some(None)));
+        assert!(!cache.begin_thumbnail_load(&bad_img));
     }
 }

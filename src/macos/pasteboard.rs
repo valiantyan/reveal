@@ -82,13 +82,10 @@ impl FileClipboard {
         })
     }
 
-    pub fn clear_if_cut(&self) {
-        let mut guard = self.internal.lock();
-        if matches!(guard.as_ref(), Some(c) if c.intent == ClipboardIntent::Cut) {
-            *guard = None;
-            drop(guard);
-            clear_system_pasteboard();
-        }
+    /// 执行移动粘贴（含 ⌘X→⌘V 与 ⌘C→⌘⌥V）后统一清空内部记录与系统剪贴板，防止重复粘贴并发冲突
+    pub fn clear_after_move(&self) {
+        *self.internal.lock() = None;
+        clear_system_pasteboard();
     }
 }
 
@@ -163,7 +160,7 @@ fn read_files_from_system_pasteboard() -> Vec<PathBuf> {
             && let Some(file_path) = url.path()
         {
             let p = PathBuf::from(file_path.to_string());
-            if p.exists() {
+            if std::fs::symlink_metadata(&p).is_ok() {
                 out.push(p);
             }
         }

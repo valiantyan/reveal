@@ -221,8 +221,11 @@ fn execute_transfer(
         };
         let mut target = dest_dir.join(name);
 
-        // 用 canonicalize 防止通过软链接路径将文件夹放入自身或子目录内
-        if src.is_dir() && is_self_or_descendant(src, dest_dir) {
+        // 仅对真实目录（非软链接）用 canonicalize 防止放入自身或子目录内
+        let src_is_real_dir = std::fs::symlink_metadata(src)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false);
+        if src_is_real_dir && is_self_or_descendant(src, dest_dir) {
             bail!(
                 "无法将文件夹「{}」放入自身或其子目录中",
                 name.to_string_lossy()
@@ -321,11 +324,7 @@ fn execute_transfer(
                         if cancel.load(Ordering::Relaxed) {
                             return Ok(());
                         }
-                        if src.is_dir() {
-                            std::fs::remove_dir_all(src)?;
-                        } else {
-                            std::fs::remove_file(src)?;
-                        }
+                        remove_path_any(src)?;
                         Ok(())
                     })
                 }
