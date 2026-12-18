@@ -15,7 +15,11 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 cp "$BUILD_DIR/reveal" "$APP_DIR/Contents/MacOS/reveal"
 cp "$ROOT_DIR/assets/Info.plist" "$APP_DIR/Contents/Info.plist"
+if [ -f "$ROOT_DIR/assets/AppIcon.icns" ]; then
+    cp "$ROOT_DIR/assets/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+fi
 chmod +x "$APP_DIR/Contents/MacOS/reveal"
+touch "$APP_DIR"
 
 echo "打包完成：$APP_DIR"
 echo "可直接运行：open \"$APP_DIR\""
