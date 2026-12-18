@@ -45,11 +45,12 @@ impl FileClipboard {
         guard.clone()
     }
 
-    pub fn is_cut(&self, path: &PathBuf) -> bool {
-        matches!(
-            self.sync_and_get_internal(),
-            Some(c) if c.intent == ClipboardIntent::Cut && c.paths.contains(path)
-        )
+    /// 每帧渲染前一次性拉取剪切路径集合，避免逐行触发 NSPasteboard IPC
+    pub fn cut_paths_snapshot(&self) -> std::collections::HashSet<PathBuf> {
+        match self.sync_and_get_internal() {
+            Some(c) if c.intent == ClipboardIntent::Cut => c.paths.into_iter().collect(),
+            _ => std::collections::HashSet::new(),
+        }
     }
 
     /// 读取待粘贴的文件列表和意图（一旦系统剪贴板被其他应用覆写为文本等，立即失效内部记录）

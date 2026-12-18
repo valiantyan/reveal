@@ -71,6 +71,11 @@ impl FileEntry {
             Some("png" | "jpg" | "jpeg" | "webp" | "gif")
         )
     }
+
+    /// 零 stat 系统调用判断是否为可进入浏览的目录（排除 macOS `.app` 应用包）
+    pub fn is_browsable_dir(&self) -> bool {
+        self.is_dir && !self.name.ends_with(".app")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -203,7 +203,11 @@ fn execute_transfer(
         bail!("目标路径不是有效文件夹: {}", dest_dir.display());
     }
 
-    let total_bytes: u64 = sources.iter().map(|s| compute_size(s)).sum();
+    // 仅在 Copy 时预先统计总字节；Move 默认走 O(1) 原子 rename，避免对大目录做无意义的递归 stat
+    let mut total_bytes: u64 = match op {
+        TransferOp::Copy => sources.iter().map(|s| compute_size(s)).sum(),
+        TransferOp::Move => 0,
+    };
     let total_items = sources.len();
     let mut completed_bytes = 0u64;
     let mut remembered_action: Option<ConflictAction> = None;
@@ -296,9 +300,11 @@ fn execute_transfer(
         let transfer_res: Result<()> = match op {
             TransferOp::Move => {
                 if std::fs::rename(src, &target).is_ok() {
-                    completed_bytes = completed_bytes.saturating_add(compute_size(&target));
                     Ok(())
                 } else {
+                    if total_bytes == 0 {
+                        total_bytes = compute_size(src);
+                    }
                     copy_recursive(
                         engine,
                         owner_window_id,

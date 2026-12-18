@@ -15,7 +15,7 @@ use gpui_platform::application;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 fn main() {
     let config = AppConfig::load();
@@ -36,12 +36,19 @@ fn main() {
         quick_look: Arc::new(QuickLookController::default()),
         next_window_id: Arc::new(AtomicU64::new(1)),
         window_sessions: Arc::new(RwLock::new(HashMap::new())),
+        app_quitting: Arc::new(AtomicBool::new(false)),
     };
 
     let session = SessionState::load();
 
     application().run(move |cx: &mut App| {
         register_keybindings(cx);
+        let quitting_flag = Arc::clone(&services.app_quitting);
+        cx.on_app_quit(move |_| {
+            quitting_flag.store(true, Ordering::SeqCst);
+            async {}
+        })
+        .detach();
         cx.activate(true);
 
         if session.windows.is_empty() {

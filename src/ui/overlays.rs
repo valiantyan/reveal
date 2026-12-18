@@ -5,20 +5,21 @@ use crate::ui::theme::ThemeColors;
 use crate::ui::workspace::{ContextMenuState, WorkspaceView};
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    Point, Styled, div, px,
+    Point, Styled, Window, div, px,
 };
 
 impl WorkspaceView {
     pub(crate) fn render_overlays(
         &self,
         colors: ThemeColors,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let mut layers = Vec::new();
         if let Some(el) = self.render_transfer_pill(colors, cx) {
             layers.push(el);
         }
-        if let Some(el) = self.render_context_menu(colors, cx) {
+        if let Some(el) = self.render_context_menu(colors, window, cx) {
             layers.push(el);
         }
         if let Some(el) = self.render_conflict_dialog(colors, cx) {
@@ -62,6 +63,7 @@ impl WorkspaceView {
                 .border_1()
                 .border_color(colors.border)
                 .shadow_md()
+                .occlude()
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -112,6 +114,7 @@ impl WorkspaceView {
     fn render_context_menu(
         &self,
         colors: ThemeColors,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let menu = self.context_menu.clone()?;
@@ -319,21 +322,54 @@ impl WorkspaceView {
             }
         };
 
+        let menu_w = 180.0_f32;
+        let menu_h = (items.len() as f32) * 30.0 + 12.0;
+        let vp = window.viewport_size();
+        let max_x = (f32::from(vp.width) - menu_w - 8.0).max(8.0);
+        let max_y = (f32::from(vp.height) - menu_h - 8.0).max(8.0);
+        let clamped_x = f32::from(pos.x).clamp(8.0, max_x);
+        let clamped_y = f32::from(pos.y).clamp(8.0, max_y);
+
+        // 全屏透明遮罩拦截外部点击关闭菜单，菜单本体用 .occlude() 阻断事件穿透到底层文件行
         Some(
             div()
+                .id("context-menu-backdrop")
                 .absolute()
-                .left(pos.x)
-                .top(pos.y)
-                .w(px(176.0))
-                .p_1()
-                .rounded_lg()
-                .bg(colors.surface_bg)
-                .border_1()
-                .border_color(colors.border)
-                .shadow_lg()
-                .flex()
-                .flex_col()
-                .children(items)
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("context-menu-panel")
+                        .absolute()
+                        .left(px(clamped_x))
+                        .top(px(clamped_y))
+                        .w(px(menu_w))
+                        .p_1()
+                        .rounded_lg()
+                        .bg(colors.surface_bg)
+                        .border_1()
+                        .border_color(colors.border)
+                        .shadow_lg()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .flex()
+                        .flex_col()
+                        .children(items),
+                )
                 .into_any_element(),
         )
     }
@@ -391,6 +427,7 @@ impl WorkspaceView {
                 .absolute()
                 .inset_0()
                 .bg(colors.backdrop)
+                .occlude()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -403,6 +440,7 @@ impl WorkspaceView {
                         .border_1()
                         .border_color(colors.border)
                         .shadow_lg()
+                        .occlude()
                         .flex()
                         .flex_col()
                         .gap_3()
@@ -472,6 +510,7 @@ impl WorkspaceView {
                 .absolute()
                 .inset_0()
                 .bg(colors.backdrop)
+                .occlude()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -484,6 +523,7 @@ impl WorkspaceView {
                         .border_1()
                         .border_color(colors.border)
                         .shadow_lg()
+                        .occlude()
                         .flex()
                         .flex_col()
                         .gap_3()
@@ -540,9 +580,16 @@ impl WorkspaceView {
                                                 if let Some(list) = this.confirm_perm_delete.take() {
                                                     match delete_permanently(&list) {
                                                         Ok(()) => {
-                                                            for p in &list {
-                                                                this.services.index.remove_path(p);
-                                                            }
+                                                            let index = std::sync::Arc::clone(
+                                                                &this.services.index,
+                                                            );
+                                                            cx.background_executor()
+                                                                .spawn(async move {
+                                                                    for p in &list {
+                                                                        index.remove_path(p);
+                                                                    }
+                                                                })
+                                                                .detach();
                                                             this.reload_active_tab(cx);
                                                             this.show_toast(
                                                                 "已永久删除选中项目",
@@ -583,6 +630,7 @@ impl WorkspaceView {
                 .absolute()
                 .inset_0()
                 .bg(colors.backdrop)
+                .occlude()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -595,6 +643,7 @@ impl WorkspaceView {
                         .border_1()
                         .border_color(colors.border)
                         .shadow_lg()
+                        .occlude()
                         .flex()
                         .flex_col()
                         .gap_3()

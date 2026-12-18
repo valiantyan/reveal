@@ -416,22 +416,19 @@ impl GlobalIndex {
             }
 
             if let Some(pat) = &pattern {
-                let name = entry.name_str();
-                utf32_buf.clear();
-                let hay = Utf32Str::new(name, &mut utf32_buf);
-
-                let score_opt = if !match_full_path {
-                    pat.score(hay, &mut matcher).map(|s| s.saturating_add(100))
+                let final_score = if match_full_path {
+                    entry.path.to_str().and_then(|path_str| {
+                        utf32_buf.clear();
+                        let full_hay = Utf32Str::new(path_str, &mut utf32_buf);
+                        pat.score(full_hay, &mut matcher)
+                    })
                 } else {
-                    None
-                };
-
-                let final_score = score_opt.or_else(|| {
-                    let path_str = entry.path.to_str()?;
+                    // 无 `/` 时仅匹配文件名，避免命中 `/Users/<用户名>` 或临时目录父路径产生大量噪声
+                    let name = entry.name_str();
                     utf32_buf.clear();
-                    let full_hay = Utf32Str::new(path_str, &mut utf32_buf);
-                    pat.score(full_hay, &mut matcher)
-                });
+                    let hay = Utf32Str::new(name, &mut utf32_buf);
+                    pat.score(hay, &mut matcher).map(|s| s.saturating_add(100))
+                };
 
                 if let Some(score) = final_score {
                     total_matched += 1;
@@ -608,7 +605,7 @@ mod tests {
         let loaded = load_snapshot(&cache_file).unwrap();
         assert!(loaded.iter().any(|e| e.name_str() == "main.rs"));
 
-        // 重命名非空文件夹后，内部子文件依然可被全局搜索命中
+        // 重命名非空文件夹后，内部子文件依然可被全局搜索命中，且父目录名不会误匹配内部不相关文件
         let old_dir = root.join("src/ui");
         let new_dir = root.join("src/views");
         std::fs::rename(&old_dir, &new_dir).unwrap();
@@ -617,6 +614,12 @@ mod tests {
         let after_rename = index.search(&SearchQuery::parse("tab_bar"), 10, &cancel);
         assert_eq!(after_rename.hits.len(), 1);
         assert_eq!(after_rename.hits[0].entry.path, new_dir.join("tab_bar.rs"));
+
+        // 无 `/` 时不匹配父路径名 "workspace"，显式含 `/` 时才按路径匹配
+        let by_name_only = index.search(&SearchQuery::parse("workspace"), 10, &cancel);
+        assert!(by_name_only.hits.is_empty());
+        let by_path = index.search(&SearchQuery::parse("views/tab"), 10, &cancel);
+        assert_eq!(by_path.hits.len(), 1);
     }
 
     #[test]

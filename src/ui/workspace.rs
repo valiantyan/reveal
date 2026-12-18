@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 跨窗口共享的底层服务（全局搜索索引、传输引擎、目录监听、原生图标、剪贴板与多窗口会话表）
 #[derive(Clone)]
@@ -40,6 +40,7 @@ pub struct AppServices {
     pub quick_look: Arc<QuickLookController>,
     pub next_window_id: Arc<AtomicU64>,
     pub window_sessions: Arc<RwLock<HashMap<u64, WindowSession>>>,
+    pub app_quitting: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -126,7 +127,7 @@ pub struct WorkspaceView {
     pub(crate) conflict_queue: VecDeque<ConflictPrompt>,
     pub(crate) conflict_apply_all: bool,
     pub(crate) confirm_perm_delete: Option<Vec<PathBuf>>,
-    toast: Option<(String, bool)>,
+    toast: Option<(String, bool, Instant)>,
     index_status: IndexStatus,
 
     _subscriptions: Vec<Subscription>,
@@ -136,6 +137,10 @@ impl Drop for WorkspaceView {
     fn drop(&mut self) {
         self.services.watcher.remove_window(self.window_id);
         self.services.transfers.unsubscribe(self.window_id);
+        // ⌘Q 整体退出应用时保留所有窗口会话，仅在用户单独关闭某个窗口时移除该窗口记录
+        if self.services.app_quitting.load(Ordering::SeqCst) {
+            return;
+        }
         let mut sessions = self.services.window_sessions.write();
         if sessions.len() > 1 {
             sessions.remove(&self.window_id);
@@ -386,6 +391,13 @@ impl WorkspaceView {
                 let keep_going = this.update(cx, |this, cx| {
                     let mut changed = false;
 
+                    if let Some((_, _, set_at)) = &this.toast
+                        && set_at.elapsed() >= Duration::from_secs(4)
+                    {
+                        this.toast = None;
+                        changed = true;
+                    }
+
                     if this.index_status != next_status {
                         this.index_status = next_status;
                         changed = true;
@@ -415,15 +427,17 @@ impl WorkspaceView {
                                     need_refresh = true;
                                 }
                                 if let Some(err) = error {
-                                    this.toast = Some((format!("操作失败: {err}"), true));
+                                    this.toast =
+                                        Some((format!("操作失败: {err}"), true, Instant::now()));
                                 } else if canceled {
-                                    this.toast = Some(("已取消传输任务".into(), false));
+                                    this.toast =
+                                        Some(("已取消传输任务".into(), false, Instant::now()));
                                 } else {
                                     let label = match op {
                                         TransferOp::Copy => "复制完成",
                                         TransferOp::Move => "移动完成",
                                     };
-                                    this.toast = Some((label.into(), false));
+                                    this.toast = Some((label.into(), false, Instant::now()));
                                 }
                             }
                         }
@@ -457,7 +471,7 @@ impl WorkspaceView {
         is_error: bool,
         cx: &mut Context<Self>,
     ) {
-        self.toast = Some((msg.into(), is_error));
+        self.toast = Some((msg.into(), is_error, Instant::now()));
         cx.notify();
     }
 
@@ -653,8 +667,16 @@ impl WorkspaceView {
         self.search_cancel.store(true, Ordering::Relaxed);
         self.search_results = None;
         self.search_input.update(cx, |i, cx| i.set_value("", cx));
+        if self.tab_bar.active().is_search_tab() {
+            let base = self.tab_bar.active().current_dir().clone();
+            self.tab_bar.active_mut().navigate(base);
+            self.reload_active_tab(cx);
+            self.sync_watched_dirs();
+            self.save_session();
+        } else {
+            cx.notify();
+        }
         window.focus(&self.focus_handle, cx);
-        cx.notify();
     }
 
     fn visible_entries(&self) -> Vec<&FileEntry> {
@@ -793,8 +815,15 @@ impl WorkspaceView {
         };
         match rename_entry(&from, &new_name) {
             Ok(to) => {
-                self.services.index.remove_path(&from);
-                self.services.index.upsert_path(&to);
+                // 索引子树更新放在后台线程执行，防止大目录重命名阻塞 UI 主线程
+                let index = Arc::clone(&self.services.index);
+                let to_bg = to.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        index.remove_path(&from);
+                        index.upsert_path(&to_bg);
+                    })
+                    .detach();
                 self.reload_active_tab(cx);
                 self.tab_bar.active_mut().selected.insert(to);
             }
@@ -950,7 +979,11 @@ impl WorkspaceView {
         let dir = self.tab_bar.active().current_dir().clone();
         match create_unique_folder(&dir, "新建文件夹") {
             Ok(created) => {
-                self.services.index.upsert_path(&created);
+                let index = Arc::clone(&self.services.index);
+                let created_bg = created.clone();
+                cx.background_executor()
+                    .spawn(async move { index.upsert_path(&created_bg) })
+                    .detach();
                 self.reload_active_tab(cx);
                 self.start_rename(created, window, cx);
             }
@@ -1089,9 +1122,14 @@ impl WorkspaceView {
         let n = selected.len();
         match move_to_trash(&selected) {
             Ok(()) => {
-                for p in &selected {
-                    self.services.index.remove_path(p);
-                }
+                let index = Arc::clone(&self.services.index);
+                cx.background_executor()
+                    .spawn(async move {
+                        for p in &selected {
+                            index.remove_path(p);
+                        }
+                    })
+                    .detach();
                 self.reload_active_tab(cx);
                 self.show_toast(format!("已移入废纸篓 ({n} 项)"), false, cx);
             }
@@ -2075,6 +2113,7 @@ impl WorkspaceView {
                     .child(self.empty_state_message())
                     .into_any_element()
             } else {
+                let cut_paths = Arc::new(self.services.clipboard.cut_paths_snapshot());
                 uniform_list(
                     "file-list",
                     item_count,
@@ -2091,9 +2130,9 @@ impl WorkspaceView {
                         for (offset, entry) in entries.into_iter().enumerate() {
                             let idx = range.start + offset;
                             let path = entry.path.clone();
-                            let browsable = is_browsable_dir(&path);
+                            let browsable = entry.is_browsable_dir();
                             let is_selected = this.tab_bar.active().selected.contains(&path);
-                            let is_cut = this.services.clipboard.is_cut(&path);
+                            let is_cut = cut_paths.contains(&path);
                             let is_renaming = this.renaming_path.as_ref() == Some(&path);
                             let icon_el = this.render_file_icon(&entry, 18.0, false, cx);
 
@@ -2295,22 +2334,36 @@ impl WorkspaceView {
         self.last_grid_cols = cols;
         let row_count = count.div_ceil(cols);
 
+        let cut_paths = Arc::new(self.services.clipboard.cut_paths_snapshot());
         uniform_list(
             "file-grid",
             row_count,
             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                let all: Vec<FileEntry> = this.visible_entries().into_iter().cloned().collect();
+                // 仅按当前可见行范围切片克隆，确保大目录下网格视图保持 O(可见项) 虚拟滚动
+                let slice_start = range.start * cols;
+                let slice_len = (range.end - range.start) * cols;
+                let visible_slice: Vec<FileEntry> = this
+                    .visible_entries()
+                    .into_iter()
+                    .skip(slice_start)
+                    .take(slice_len)
+                    .cloned()
+                    .collect();
                 let mut rows = Vec::with_capacity(range.end - range.start);
 
-                for row_idx in range {
-                    let start = row_idx * cols;
-                    let end = (start + cols).min(all.len());
+                for (rel_row, row_idx) in range.enumerate() {
+                    let local_start = rel_row * cols;
+                    if local_start >= visible_slice.len() {
+                        break;
+                    }
+                    let local_end = (local_start + cols).min(visible_slice.len());
                     let mut cells = Vec::with_capacity(cols);
 
-                    for (idx, entry) in all.iter().enumerate().take(end).skip(start) {
+                    for (offset, entry) in visible_slice[local_start..local_end].iter().enumerate() {
+                        let idx = row_idx * cols + offset;
                         let path = entry.path.clone();
                         let is_selected = this.tab_bar.active().selected.contains(&path);
-                        let is_cut = this.services.clipboard.is_cut(&path);
+                        let is_cut = cut_paths.contains(&path);
                         let is_renaming = this.renaming_path.as_ref() == Some(&path);
                         let icon_el = this.render_file_icon(entry, 56.0, true, cx);
 
@@ -2433,7 +2486,7 @@ impl WorkspaceView {
             .border_color(colors.border)
             .text_xs()
             .text_color(colors.text_muted)
-            .child(if let Some((msg, is_err)) = &self.toast {
+            .child(if let Some((msg, is_err, _)) = &self.toast {
                 div()
                     .text_color(if *is_err {
                         colors.danger
@@ -2536,7 +2589,7 @@ impl Render for WorkspaceView {
             ViewMode::Grid => self.render_grid_view(colors, window, cx),
         };
 
-        let overlays = self.render_overlays(colors, cx);
+        let overlays = self.render_overlays(colors, window, cx);
 
         div()
             .relative()

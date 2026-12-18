@@ -149,7 +149,10 @@ fn load_macos_icon_render_image(path: &Path, size_px: u32) -> Option<RenderImage
     let tiff_data = image.TIFFRepresentation()?;
     let rep = NSBitmapImageRep::imageRepWithData(&tiff_data)?;
 
-    // 直接从 NSBitmapImageRep 读取原始像素缓冲，免去无意义的 PNG 压缩/解压往返
+    // 直接从 NSBitmapImageRep 读取原始交错像素缓冲，免去无意义的 PNG 压缩/解压往返
+    if rep.isPlanar() {
+        return None;
+    }
     let w = rep.pixelsWide();
     let h = rep.pixelsHigh();
     let spp = rep.samplesPerPixel();
@@ -162,7 +165,12 @@ fn load_macos_icon_render_image(path: &Path, size_px: u32) -> Option<RenderImage
         let h = h as usize;
         let spp = spp as usize;
         let row_bytes = row_bytes as usize;
-        let raw = unsafe { std::slice::from_raw_parts(ptr, row_bytes * h) };
+        let min_row_bytes = w.checked_mul(spp)?;
+        let total_bytes = row_bytes.checked_mul(h)?;
+        if row_bytes < min_row_bytes {
+            return None;
+        }
+        let raw = unsafe { std::slice::from_raw_parts(ptr, total_bytes) };
         let mut rgba = Vec::with_capacity(w * h * 4);
         for y in 0..h {
             let row = &raw[y * row_bytes..y * row_bytes + w * spp];
