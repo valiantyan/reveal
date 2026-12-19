@@ -99,22 +99,8 @@ impl WorkspaceView {
         let bm_file_str = bookmarks_path().display().to_string();
 
         let filtered: Vec<_> = store
-            .items
-            .iter()
-            .filter(|b| {
-                if let Some(g) = &selected_group
-                    && &b.group != g
-                {
-                    return false;
-                }
-                if !filter_q.is_empty() {
-                    let t = b.title.to_lowercase();
-                    let p = b.path.to_string_lossy().to_lowercase();
-                    let g = b.group.to_lowercase();
-                    return t.contains(&filter_q) || p.contains(&filter_q) || g.contains(&filter_q);
-                }
-                true
-            })
+            .filter_items(selected_group.as_deref(), &filter_q)
+            .into_iter()
             .cloned()
             .collect();
 
