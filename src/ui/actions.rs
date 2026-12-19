@@ -69,7 +69,11 @@ actions!(
 );
 
 pub fn register_keybindings(cx: &mut App) {
-    cx.bind_keys([
+    cx.bind_keys(keybindings());
+}
+
+fn keybindings() -> Vec<KeyBinding> {
+    vec![
         // TextInput 上下文快捷键
         KeyBinding::new("backspace", InputBackspace, Some("TextInput")),
         KeyBinding::new("delete", InputDelete, Some("TextInput")),
@@ -153,5 +157,36 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-shift-.", ToggleHidden, Some("!ModalOpen")),
         KeyBinding::new("cmd-shift-v", ToggleViewMode, Some("!ModalOpen")),
         KeyBinding::new("cmd-enter", PinSearchAsTab, Some("!ModalOpen")),
-    ]);
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{KeyContext, Keymap, Keystroke};
+    use std::any::TypeId;
+
+    #[test]
+    fn toggle_hidden_binds_both_macos_shifted_period_forms_outside_modals() {
+        let keymap = Keymap::new(keybindings());
+        let workspace = [KeyContext::parse("Workspace").unwrap()];
+        let modal = [KeyContext::parse("ModalOpen").unwrap()];
+
+        for raw in ["cmd->", "cmd-shift-."] {
+            let stroke = Keystroke::parse(raw).unwrap();
+            let (matched, _) = keymap.bindings_for_input(std::slice::from_ref(&stroke), &workspace);
+            assert!(
+                matched
+                    .iter()
+                    .any(|b| b.action().type_id() == TypeId::of::<ToggleHidden>()),
+                "{raw} should resolve to ToggleHidden in Workspace"
+            );
+            let (modal_matched, _) =
+                keymap.bindings_for_input(std::slice::from_ref(&stroke), &modal);
+            assert!(
+                modal_matched.is_empty(),
+                "{raw} must not trigger ToggleHidden while ModalOpen"
+            );
+        }
+    }
 }
