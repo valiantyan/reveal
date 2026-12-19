@@ -148,6 +148,8 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-alt-b", OpenBookmarks, Some("!ModalOpen")),
         KeyBinding::new("cmd-d", ToggleBookmarkCurrent, Some("!ModalOpen")),
         KeyBinding::new("cmd-alt-s", OpenSessions, Some("!ModalOpen")),
+        // macOS GPUI 会将非字母键的 Shift 组合规范化为移位字符（⌘⇧. -> cmd->），同时保留 cmd-shift-. 兼容其他布局
+        KeyBinding::new("cmd->", ToggleHidden, Some("!ModalOpen")),
         KeyBinding::new("cmd-shift-.", ToggleHidden, Some("!ModalOpen")),
         KeyBinding::new("cmd-shift-v", ToggleViewMode, Some("!ModalOpen")),
         KeyBinding::new("cmd-enter", PinSearchAsTab, Some("!ModalOpen")),
