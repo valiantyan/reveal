@@ -9,7 +9,7 @@
 ```text
 src/main.rs
    └── src/ui/
-          ├── src/config/ (当前 src/config.rs，PR 2 拆分)
+          ├── src/config/
           ├── src/search/
           ├── src/fs/
           ├── src/macos/
@@ -23,8 +23,7 @@ src/main.rs
 
 ## 2. 文件体量与模块内聚
 
-- **新建源码文件**：生产代码软上限 **600 行**，硬评审阈值 **1,000 行**；超过阈值时必须在同一 PR 内按职责拆分。
-- **既有待拆分豁免**（按路线图在 PR 2 / PR 3 拆分后移除豁免）：`src/config.rs`、`src/ui/workspace.rs`、`src/ui/pages.rs`、`src/ui/overlays.rs`。
+- **源码文件体量上限**：生产代码软上限 **600–800 行**，硬评审阈值 **1,000 行**；超过阈值时必须在同一 PR 内按职责拆分。
 - `src/search/index.rs` 为自研竞技场索引核心（含压测套件），仅允许在保持零额外堆分配与既有基准不退化的前提下增量维护。
 
 ## 3. GPUI 与 macOS 不可违背不变量
