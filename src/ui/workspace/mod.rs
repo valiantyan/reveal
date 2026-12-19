@@ -510,9 +510,10 @@ impl WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 右键菜单、弹窗打开，或已卸载的内置页/设置弹窗/重命名输入框仍持焦时，统一收回焦点防止快捷键失效
-        let stale_bm_focus = !self.tab_bar.active().is_bookmarks_tab()
+        let has_search_results = self.search.results.is_some();
+        let stale_bm_focus = (!self.tab_bar.active().is_bookmarks_tab() || has_search_results)
             && self.bookmarks_page.read(cx).has_focused_input(window, cx);
-        let stale_ses_focus = !self.tab_bar.active().is_sessions_tab()
+        let stale_ses_focus = (!self.tab_bar.active().is_sessions_tab() || has_search_results)
             && self.sessions_page.read(cx).has_focused_input(window, cx);
         let stale_settings_focus =
             !self.show_settings && self.settings_modal.read(cx).has_focused_input(window, cx);

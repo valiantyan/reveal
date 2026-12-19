@@ -60,6 +60,7 @@ impl WorkspaceView {
     }
 
     pub(super) fn trigger_search(&mut self, raw: String, cx: &mut Context<Self>) {
+        self.renaming_path = None;
         if raw.trim().is_empty() {
             self.invalidate_pending_search();
             self.search.results = None;
@@ -154,6 +155,7 @@ impl WorkspaceView {
     }
 
     pub(super) fn clear_live_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.renaming_path = None;
         self.invalidate_pending_search();
         self.search.results = None;
         self.search_input.update(cx, |i, cx| i.set_value("", cx));
