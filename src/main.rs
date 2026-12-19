@@ -5,11 +5,14 @@ mod model;
 mod search;
 mod ui;
 
-use crate::config::{AppConfig, SessionState, index_cache_path};
+use crate::config::{AppConfig, BookmarkStore, SessionState, index_cache_path};
 use crate::fs::{DirWatcher, TransferEngine};
 use crate::macos::{FileClipboard, IconCache, QuickLookController};
 use crate::search::GlobalIndex;
-use crate::ui::actions::{CloseTab, NewTab, NewWindow, QuitApp, ReopenTab};
+use crate::ui::actions::{
+    CloseTab, NewTab, NewWindow, OpenBookmarks, OpenSessions, QuitApp, ReopenTab,
+    ToggleBookmarkBar, ToggleBookmarkCurrent,
+};
 use crate::ui::{AppServices, WorkspaceView, register_keybindings};
 use gpui::{App, Menu, MenuItem};
 use gpui_platform::application;
@@ -20,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 fn main() {
     let config = AppConfig::load();
+    let bookmarks = BookmarkStore::load();
     let index = GlobalIndex::new(
         config.index_roots.clone(),
         config.excluded_dirs.clone(),
@@ -29,6 +33,7 @@ fn main() {
 
     let services = AppServices {
         config: Arc::new(RwLock::new(config)),
+        bookmarks: Arc::new(RwLock::new(bookmarks)),
         index,
         transfers: TransferEngine::new(),
         watcher: DirWatcher::new(),
@@ -83,6 +88,12 @@ fn main() {
                 MenuItem::action("新建标签页", NewTab),
                 MenuItem::action("关闭标签页", CloseTab),
                 MenuItem::action("恢复已关闭的标签页", ReopenTab),
+            ]),
+            Menu::new("书签与会话").items(vec![
+                MenuItem::action("收藏当前文件夹", ToggleBookmarkCurrent),
+                MenuItem::action("显示/隐藏书签栏", ToggleBookmarkBar),
+                MenuItem::action("打开收藏夹书签页", OpenBookmarks),
+                MenuItem::action("打开会话记录管理", OpenSessions),
             ]),
         ]);
 

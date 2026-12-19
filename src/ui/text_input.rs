@@ -33,6 +33,7 @@ pub struct TextInput {
     placeholder_color: Hsla,
     selection_bg: Hsla,
     cursor_color: Hsla,
+    select_all_on_click: bool,
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
@@ -58,7 +59,14 @@ impl TextInput {
             placeholder_color: gpui::rgb(0x9aa0aa).into(),
             selection_bg: gpui::rgba(0x3b82f655).into(),
             cursor_color: gpui::rgb(0x3b82f6).into(),
+            select_all_on_click: false,
         }
+    }
+
+    /// 浏览器地址栏模式：未聚焦状态下首次单击自动全选，已聚焦后单击定位光标
+    pub fn with_select_all_on_click(mut self, enabled: bool) -> Self {
+        self.select_all_on_click = enabled;
+        self
     }
 
     pub fn set_colors(
@@ -539,7 +547,9 @@ impl gpui::Element for TextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        if let Some(selection) = prepaint.selection.take() {
+        if focus_handle.is_focused(window)
+            && let Some(selection) = prepaint.selection.take()
+        {
             window.paint_quad(selection);
         }
         if let Some(line) = prepaint.line.take() {
@@ -586,14 +596,20 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::on_escape))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
                 cx.stop_propagation();
+                let was_focused = this.focus_handle.is_focused(window);
                 window.focus(&this.focus_handle, cx);
-                if let (Some(bounds), Some(layout)) = (this.last_bounds, this.last_layout.as_ref()) {
+                if (!was_focused && this.select_all_on_click) || ev.click_count >= 2 {
+                    this.select_all_text(cx);
+                } else if let (Some(bounds), Some(layout)) = (this.last_bounds, this.last_layout.as_ref()) {
                     let local_x = ev.position.x - bounds.left();
                     let idx = layout.closest_index_for_x(local_x);
                     this.move_to(idx, cx);
                 }
             }))
             .w_full()
+            .h_full()
+            .flex()
+            .items_center()
             .overflow_hidden()
             .cursor_text()
             .child(TextElement {
