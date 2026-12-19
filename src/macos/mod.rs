@@ -52,6 +52,13 @@ pub fn reveal_in_finder(path: &Path) {
     let _ = Command::new("open").arg("-R").arg(path).spawn();
 }
 
+/// 打开 macOS「系统设置 -> 隐私与安全性 -> 完全磁盘访问权限」面板
+pub fn open_full_disk_access_settings() {
+    let _ = Command::new("open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+        .spawn();
+}
+
 pub fn list_mounted_volumes() -> Vec<VolumeInfo> {
     let mut volumes = Vec::new();
     let root = Path::new("/Volumes");

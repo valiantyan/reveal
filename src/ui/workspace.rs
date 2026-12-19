@@ -5,7 +5,7 @@ use crate::fs::{
 };
 use crate::macos::{
     ClipboardIntent, FileClipboard, IconCache, IconSize, QuickLookController, VolumeInfo,
-    classify_file_badge, list_mounted_volumes, open_path,
+    classify_file_badge, list_mounted_volumes, open_full_disk_access_settings, open_path,
 };
 use crate::model::{
     FileEntry, PinnedSearch, SearchScope, SortColumn, SortOrder, TabBarModel, TabId, TabKind,
@@ -87,13 +87,34 @@ pub(crate) enum ContextMenuState {
     },
 }
 
+struct DirLoadError {
+    message: String,
+    is_permission_denied: bool,
+    path: PathBuf,
+}
+
+impl DirLoadError {
+    fn from_anyhow(path: PathBuf, err: &anyhow::Error) -> Self {
+        let is_permission_denied = err.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::PermissionDenied)
+        });
+        Self {
+            message: err.to_string(),
+            is_permission_denied,
+            path,
+        }
+    }
+}
+
 pub struct WorkspaceView {
     window_id: u64,
     pub(crate) services: AppServices,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) tab_bar: TabBarModel,
     entries: Vec<FileEntry>,
-    load_error: Option<String>,
+    load_error: Option<DirLoadError>,
     list_scroll: UniformListScrollHandle,
     grid_scroll: UniformListScrollHandle,
     last_grid_cols: usize,
@@ -177,6 +198,7 @@ impl WorkspaceView {
         let bounds = gpui::Bounds::centered(None, size(px(1160.0), px(740.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(860.0), px(540.0))),
             window_background: WindowBackgroundAppearance::Blurred,
             titlebar: Some(TitlebarOptions {
                 title: Some("Reveal".into()),
@@ -577,7 +599,7 @@ impl WorkspaceView {
                 }
                 Err(e) => {
                     self.entries.clear();
-                    self.load_error = Some(e.to_string());
+                    self.load_error = Some(DirLoadError::from_anyhow(dir.clone(), &e));
                 }
             }
             if let Some(renaming) = &self.renaming_path
@@ -615,7 +637,7 @@ impl WorkspaceView {
                     }
                     Err(e) => {
                         self.entries.clear();
-                        self.load_error = Some(e.to_string());
+                        self.load_error = Some(DirLoadError::from_anyhow(dir.clone(), &e));
                     }
                 }
                 self.search_results = None;
@@ -833,14 +855,155 @@ impl WorkspaceView {
         }
     }
 
-    fn empty_state_message(&self) -> String {
+    fn render_empty_or_error_state(
+        &self,
+        colors: ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if let Some(err) = &self.load_error {
-            err.clone()
-        } else if self.search_results.is_some() {
-            "无匹配搜索结果".to_string()
-        } else {
-            "此文件夹为空".to_string()
+            if err.is_permission_denied {
+                let is_trash = err.path.file_name().and_then(|n| n.to_str()) == Some(".Trash");
+                let target_path = err.path.clone();
+                let title = if is_trash {
+                    "需要「完全磁盘访问权限」以查看废纸篓"
+                } else {
+                    "无权限读取此目录"
+                };
+                let detail = if is_trash {
+                    "macOS 系统安全机制（TCC）限制第三方应用直接读取 ~/.Trash。请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中勾选 Reveal 后点击重新读取。"
+                } else {
+                    "macOS 限制了当前应用访问该路径，可在系统设置授权或在 Finder 中打开查看。"
+                };
+                return div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p_6()
+                    .child(
+                        div()
+                            .w(px(440.0))
+                            .p_5()
+                            .rounded(px(16.0))
+                            .bg(colors.surface_bg)
+                            .border_1()
+                            .border_color(colors.glass_border_strong)
+                            .shadow(colors.panel_shadows())
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_3()
+                            .child(self.render_sf_icon(
+                                if is_trash { "trash.slash.fill" } else { "lock.shield.fill" },
+                                colors.accent_rgb,
+                                32.0,
+                                "🔒",
+                            ))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(colors.text_primary)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_center()
+                                    .text_color(colors.text_muted)
+                                    .child(detail),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .pt_1()
+                                    .child(
+                                        div()
+                                            .id("btn-open-fda-settings")
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded_full()
+                                            .bg(colors.selection_gradient())
+                                            .border_1()
+                                            .border_color(colors.glass_border_strong)
+                                            .text_xs()
+                                            .text_color(colors.accent_fg)
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                                open_full_disk_access_settings();
+                                            })
+                                            .child("前往系统设置授权"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-open-in-finder")
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded_full()
+                                            .bg(colors.control_bg)
+                                            .border_1()
+                                            .border_color(colors.glass_border)
+                                            .text_xs()
+                                            .text_color(colors.text_primary)
+                                            .hover(|s| s.bg(colors.control_hover_bg))
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                                                open_path(&target_path);
+                                            })
+                                            .child("在 Finder 中打开"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-retry-load-dir")
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded_full()
+                                            .bg(colors.control_bg)
+                                            .border_1()
+                                            .border_color(colors.glass_border)
+                                            .text_xs()
+                                            .text_color(colors.text_primary)
+                                            .hover(|s| s.bg(colors.control_hover_bg))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.reload_active_tab(cx);
+                                                }),
+                                            )
+                                            .child("重新读取"),
+                                    ),
+                            ),
+                    )
+                    .into_any_element();
+            }
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(colors.text_muted)
+                .child(err.message.clone())
+                .into_any_element();
         }
+
+        let msg = if self.search_results.is_some() {
+            "无匹配搜索结果"
+        } else {
+            "此文件夹为空"
+        };
+        div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_sm()
+            .text_color(colors.text_muted)
+            .child(msg)
+            .into_any_element()
     }
 
     fn selected_paths(&self) -> Vec<PathBuf> {
@@ -1968,7 +2131,8 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .w(px(310.0))
+                    .w(px(268.0))
+                    .min_w(px(220.0))
                     .h(px(32.0))
                     .px_2()
                     .rounded_full()
@@ -2737,15 +2901,7 @@ impl WorkspaceView {
                     ),
             )
             .child(if item_count == 0 {
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .text_color(colors.text_muted)
-                    .child(self.empty_state_message())
-                    .into_any_element()
+                self.render_empty_or_error_state(colors, cx)
             } else {
                 let cut_paths = Arc::new(self.services.clipboard.cut_paths_snapshot());
                 uniform_list(
@@ -2966,15 +3122,7 @@ impl WorkspaceView {
     ) -> AnyElement {
         let count = self.visible_len();
         if count == 0 {
-            return div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(colors.text_muted)
-                .child(self.empty_state_message())
-                .into_any_element();
+            return self.render_empty_or_error_state(colors, cx);
         }
 
         let content_width = f32::from(window.viewport_size().width)
