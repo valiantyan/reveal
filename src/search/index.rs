@@ -6,92 +6,94 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use parking_lot::RwLock;
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const SNAPSHOT_MAGIC: &[u8; 4] = b"RVL1";
+const SNAPSHOT_MAGIC: &[u8; 4] = b"RVL2";
+const COMPACT_RECORD_BYTES: usize = 31;
+const PARALLEL_SEARCH_THRESHOLD: usize = 24_000;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IndexedEntry {
-    pub path: PathBuf,
-    pub name_offset: u32,
-    pub is_dir: bool,
-    pub size: u64,
-    pub modified_secs: i64,
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
-impl IndexedEntry {
-    pub fn from_path_and_meta(
-        path: PathBuf,
-        is_dir: bool,
-        size: u64,
-        modified: Option<SystemTime>,
-    ) -> Self {
-        let full = path.to_string_lossy();
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_default();
-        let name_offset = full.len().saturating_sub(name.len()) as u32;
-        let modified_secs = modified
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+#[inline]
+fn compute_name_and_ext_rel(bytes: &[u8], is_dir: bool) -> (u16, u16) {
+    let trimmed_len = if bytes.len() > 1 && bytes.last() == Some(&b'/') {
+        bytes.len() - 1
+    } else {
+        bytes.len()
+    };
+    let slice = &bytes[..trimmed_len];
+    let name_rel = slice
+        .iter()
+        .rposition(|&b| b == b'/')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let name = &slice[name_rel..];
+    let ext_rel = if is_dir || name == b".." {
+        u16::MAX
+    } else if let Some(dot) = name.iter().rposition(|&b| b == b'.') {
+        if dot > 0 {
+            (name_rel + dot + 1) as u16
+        } else {
+            u16::MAX
+        }
+    } else {
+        u16::MAX
+    };
+    (name_rel as u16, ext_rel)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CompactEntry {
+    path_start: u64,
+    size: u64,
+    modified_secs: i64,
+    path_len: u16,
+    name_rel: u16,
+    ext_rel: u16,
+    is_dir: bool,
+}
+
+impl CompactEntry {
+    #[inline]
+    fn name_len(&self) -> usize {
+        self.path_len.saturating_sub(self.name_rel) as usize
+    }
+
+    fn write_le(&self, out: &mut [u8; COMPACT_RECORD_BYTES]) {
+        out[0..8].copy_from_slice(&self.path_start.to_le_bytes());
+        out[8..16].copy_from_slice(&self.size.to_le_bytes());
+        out[16..24].copy_from_slice(&self.modified_secs.to_le_bytes());
+        out[24..26].copy_from_slice(&self.path_len.to_le_bytes());
+        out[26..28].copy_from_slice(&self.name_rel.to_le_bytes());
+        out[28..30].copy_from_slice(&self.ext_rel.to_le_bytes());
+        out[30] = u8::from(self.is_dir);
+    }
+
+    fn read_le(buf: &[u8; COMPACT_RECORD_BYTES]) -> Self {
         Self {
-            path,
-            name_offset,
-            is_dir,
-            size,
-            modified_secs,
-        }
-    }
-
-    pub fn name_str(&self) -> &str {
-        match self.path.to_str() {
-            Some(s)
-                if (self.name_offset as usize) <= s.len()
-                    && s.is_char_boundary(self.name_offset as usize) =>
-            {
-                &s[self.name_offset as usize..]
-            }
-            _ => self
-                .path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(""),
-        }
-    }
-
-    pub fn ext_str(&self) -> Option<&str> {
-        if self.is_dir {
-            None
-        } else {
-            self.path.extension().and_then(|e| e.to_str())
-        }
-    }
-
-    pub fn to_file_entry(&self) -> FileEntry {
-        let name = self.name_str().to_string();
-        let is_hidden = name.starts_with('.');
-        let extension = self.ext_str().map(|s| s.to_lowercase());
-        let modified = if self.modified_secs > 0 {
-            Some(UNIX_EPOCH + Duration::from_secs(self.modified_secs as u64))
-        } else {
-            None
-        };
-        FileEntry {
-            path: self.path.clone(),
-            name,
-            is_dir: self.is_dir,
-            is_symlink: false,
-            is_hidden,
-            size: self.size,
-            modified,
-            extension,
+            path_start: u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+            size: u64::from_le_bytes(buf[8..16].try_into().unwrap()),
+            modified_secs: i64::from_le_bytes(buf[16..24].try_into().unwrap()),
+            path_len: u16::from_le_bytes(buf[24..26].try_into().unwrap()),
+            name_rel: u16::from_le_bytes(buf[26..28].try_into().unwrap()),
+            ext_rel: u16::from_le_bytes(buf[28..30].try_into().unwrap()),
+            is_dir: buf[30] != 0,
         }
     }
 }
@@ -117,60 +119,208 @@ pub enum IndexStatus {
     Ready { count: usize, elapsed_ms: u64 },
 }
 
+/// 连续字节竞技场索引：所有路径共享单一 Vec<u8>，消除百万级独立 PathBuf 堆分配与重复键开销
 #[derive(Default)]
 struct IndexData {
-    entries: Vec<IndexedEntry>,
-    path_to_idx: HashMap<PathBuf, usize>,
+    path_arena: Vec<u8>,
+    entries: Vec<CompactEntry>,
+    path_hash_to_idx: HashMap<u64, u32>,
+    hash_collisions: Vec<(u64, u32)>,
 }
 
 impl IndexData {
-    fn from_entries(raw: Vec<IndexedEntry>) -> Self {
-        let mut entries = Vec::with_capacity(raw.len());
-        let mut path_to_idx = HashMap::with_capacity(raw.len());
-        for e in raw {
-            if let Some(&idx) = path_to_idx.get(&e.path) {
-                entries[idx] = e;
-            } else {
-                let idx = entries.len();
-                path_to_idx.insert(e.path.clone(), idx);
-                entries.push(e);
-            }
-        }
+    fn with_capacity(entry_cap: usize, arena_cap: usize) -> Self {
         Self {
-            entries,
-            path_to_idx,
+            path_arena: Vec::with_capacity(arena_cap),
+            entries: Vec::with_capacity(entry_cap),
+            path_hash_to_idx: HashMap::with_capacity(entry_cap),
+            hash_collisions: Vec::new(),
         }
     }
 
-    fn upsert(&mut self, entry: IndexedEntry) {
-        if let Some(&idx) = self.path_to_idx.get(&entry.path) {
-            self.entries[idx] = entry;
+    #[inline]
+    fn path_bytes(&self, entry: &CompactEntry) -> &[u8] {
+        let start = entry.path_start as usize;
+        let end = start + entry.path_len as usize;
+        &self.path_arena[start..end]
+    }
+
+    #[inline]
+    fn path_str(&self, entry: &CompactEntry) -> Option<&str> {
+        std::str::from_utf8(self.path_bytes(entry)).ok()
+    }
+
+    #[inline]
+    fn name_bytes(&self, entry: &CompactEntry) -> &[u8] {
+        let bytes = self.path_bytes(entry);
+        &bytes[entry.name_rel as usize..]
+    }
+
+    #[inline]
+    fn name_str(&self, entry: &CompactEntry) -> Option<&str> {
+        std::str::from_utf8(self.name_bytes(entry)).ok()
+    }
+
+    #[inline]
+    fn ext_str(&self, entry: &CompactEntry) -> Option<&str> {
+        if entry.is_dir || entry.ext_rel == u16::MAX {
+            return None;
+        }
+        let bytes = self.path_bytes(entry);
+        std::str::from_utf8(&bytes[entry.ext_rel as usize..]).ok()
+    }
+
+    fn to_file_entry(&self, entry: &CompactEntry) -> FileEntry {
+        let path_bytes = self.path_bytes(entry);
+        let path = PathBuf::from(OsStr::from_bytes(path_bytes));
+        let name = String::from_utf8_lossy(self.name_bytes(entry)).into_owned();
+        let is_hidden = name.starts_with('.');
+        let extension = self.ext_str(entry).map(|s| s.to_lowercase());
+        let modified = if entry.modified_secs > 0 {
+            Some(UNIX_EPOCH + Duration::from_secs(entry.modified_secs as u64))
         } else {
-            let idx = self.entries.len();
-            self.path_to_idx.insert(entry.path.clone(), idx);
-            self.entries.push(entry);
+            None
+        };
+        FileEntry {
+            path,
+            name,
+            is_dir: entry.is_dir,
+            is_symlink: false,
+            is_hidden,
+            size: entry.size,
+            modified,
+            extension,
+        }
+    }
+
+    fn find_idx(&self, path_bytes: &[u8]) -> Option<usize> {
+        let h = fnv1a_64(path_bytes);
+        if let Some(&idx) = self.path_hash_to_idx.get(&h)
+            && self.path_bytes(&self.entries[idx as usize]) == path_bytes
+        {
+            return Some(idx as usize);
+        }
+        for &(ch, cidx) in &self.hash_collisions {
+            if ch == h && self.path_bytes(&self.entries[cidx as usize]) == path_bytes {
+                return Some(cidx as usize);
+            }
+        }
+        None
+    }
+
+    fn insert_hash(&mut self, h: u64, idx: u32) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.path_hash_to_idx.entry(h) {
+            slot.insert(idx);
+        } else {
+            self.hash_collisions.push((h, idx));
+        }
+    }
+
+    fn remove_hash(&mut self, h: u64, idx: u32) {
+        if self.path_hash_to_idx.get(&h).copied() == Some(idx) {
+            self.path_hash_to_idx.remove(&h);
+            if let Some(pos) = self.hash_collisions.iter().position(|&(ch, _)| ch == h) {
+                let (_, promoted) = self.hash_collisions.swap_remove(pos);
+                self.path_hash_to_idx.insert(h, promoted);
+            }
+        } else if let Some(pos) = self
+            .hash_collisions
+            .iter()
+            .position(|&(ch, cidx)| ch == h && cidx == idx)
+        {
+            self.hash_collisions.swap_remove(pos);
+        }
+    }
+
+    fn remap_hash(&mut self, h: u64, old_idx: u32, new_idx: u32) {
+        if let Some(slot) = self.path_hash_to_idx.get_mut(&h)
+            && *slot == old_idx
+        {
+            *slot = new_idx;
+            return;
+        }
+        if let Some((_, cidx)) = self
+            .hash_collisions
+            .iter_mut()
+            .find(|(ch, cidx)| *ch == h && *cidx == old_idx)
+        {
+            *cidx = new_idx;
+        }
+    }
+
+    fn upsert_raw(&mut self, path_bytes: &[u8], is_dir: bool, size: u64, modified_secs: i64) {
+        if path_bytes.is_empty() || path_bytes.len() > u16::MAX as usize {
+            return;
+        }
+        let (name_rel, ext_rel) = compute_name_and_ext_rel(path_bytes, is_dir);
+        if let Some(idx) = self.find_idx(path_bytes) {
+            let entry = &mut self.entries[idx];
+            entry.is_dir = is_dir;
+            entry.size = size;
+            entry.modified_secs = modified_secs;
+            entry.name_rel = name_rel;
+            entry.ext_rel = ext_rel;
+            return;
+        }
+        let Ok(idx) = u32::try_from(self.entries.len()) else {
+            return;
+        };
+        let path_start = self.path_arena.len() as u64;
+        self.path_arena.extend_from_slice(path_bytes);
+        self.entries.push(CompactEntry {
+            path_start,
+            size,
+            modified_secs,
+            path_len: path_bytes.len() as u16,
+            name_rel,
+            ext_rel,
+            is_dir,
+        });
+        self.insert_hash(fnv1a_64(path_bytes), idx);
+    }
+
+    fn upsert(&mut self, path: &Path, is_dir: bool, size: u64, modified: Option<SystemTime>) {
+        let modified_secs = modified
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        self.upsert_raw(path.as_os_str().as_bytes(), is_dir, size, modified_secs);
+    }
+
+    fn remove_bytes(&mut self, path_bytes: &[u8]) {
+        let Some(idx) = self.find_idx(path_bytes) else {
+            return;
+        };
+        let h = fnv1a_64(path_bytes);
+        self.remove_hash(h, idx as u32);
+        let last = self.entries.len() - 1;
+        self.entries.swap_remove(idx);
+        if idx < self.entries.len() {
+            let moved_hash = fnv1a_64(self.path_bytes(&self.entries[idx]));
+            self.remap_hash(moved_hash, last as u32, idx as u32);
         }
     }
 
     fn remove(&mut self, path: &Path) {
-        if let Some(idx) = self.path_to_idx.remove(path) {
-            self.entries.swap_remove(idx);
-            if idx < self.entries.len() {
-                let moved_path = self.entries[idx].path.clone();
-                self.path_to_idx.insert(moved_path, idx);
-            }
-        }
+        self.remove_bytes(path.as_os_str().as_bytes());
     }
 
     fn remove_prefix(&mut self, dir: &Path) {
-        let to_remove: Vec<PathBuf> = self
+        let dir_bytes = dir.as_os_str().as_bytes();
+        let to_remove: Vec<Vec<u8>> = self
             .entries
             .iter()
-            .filter(|e| e.path == dir || e.path.starts_with(dir))
-            .map(|e| e.path.clone())
+            .filter_map(|e| {
+                let pb = self.path_bytes(e);
+                let matched = pb == dir_bytes
+                    || (pb.len() > dir_bytes.len()
+                        && pb.starts_with(dir_bytes)
+                        && (dir_bytes.ends_with(b"/") || pb[dir_bytes.len()] == b'/'));
+                if matched { Some(pb.to_vec()) } else { None }
+            })
             .collect();
-        for p in to_remove {
-            self.remove(&p);
+        for pb in to_remove {
+            self.remove_bytes(&pb);
         }
     }
 }
@@ -229,11 +379,11 @@ impl GlobalIndex {
             .name("reveal-index-boot".into())
             .spawn(move || {
                 *this.status.write() = IndexStatus::LoadingCache;
-                if let Ok(entries) = load_snapshot(&this.cache_path)
-                    && !entries.is_empty()
+                if let Ok(loaded) = load_snapshot_data(&this.cache_path)
+                    && !loaded.entries.is_empty()
                 {
-                    let count = entries.len();
-                    *this.data.write() = IndexData::from_entries(entries);
+                    let count = loaded.entries.len();
+                    *this.data.write() = loaded;
                     *this.status.write() = IndexStatus::Ready {
                         count,
                         elapsed_ms: 0,
@@ -267,19 +417,19 @@ impl GlobalIndex {
         let excluded = self.excluded.read().clone();
 
         *self.status.write() = IndexStatus::Scanning;
-        let Some(entries) = scan_roots_cancellable(&roots, &excluded, &self.rebuild_gen, gen_id)
+        let Some(new_data) = scan_roots_cancellable(&roots, &excluded, &self.rebuild_gen, gen_id)
         else {
             return false;
         };
         if self.rebuild_gen.load(Ordering::SeqCst) != gen_id {
             return false;
         }
-        let count = entries.len();
-        let _ = save_snapshot(&self.cache_path, &entries, gen_id);
+        let count = new_data.entries.len();
+        let _ = save_snapshot_data(&self.cache_path, &new_data, gen_id);
         if self.rebuild_gen.load(Ordering::SeqCst) != gen_id {
             return false;
         }
-        *self.data.write() = IndexData::from_entries(entries);
+        *self.data.write() = new_data;
         *self.status.write() = IndexStatus::Ready {
             count,
             elapsed_ms: started.elapsed().as_millis() as u64,
@@ -305,25 +455,33 @@ impl GlobalIndex {
         if let Ok(meta) = std::fs::symlink_metadata(&canonical) {
             let is_dir = meta.file_type().is_dir();
             let size = if is_dir { 0 } else { meta.len() };
-            let entry = IndexedEntry::from_path_and_meta(
-                canonical.clone(),
-                is_dir,
-                size,
-                meta.modified().ok(),
-            );
+            let modified = meta.modified().ok();
 
             // 若为新增或改名后的非空目录，同时扫描补录其子树文件，避免整个子树从全局搜索消失
-            let is_new_dir = is_dir && !self.data.read().path_to_idx.contains_key(&canonical);
+            let is_new_dir = is_dir
+                && self
+                    .data
+                    .read()
+                    .find_idx(canonical.as_os_str().as_bytes())
+                    .is_none();
             let subtree = if is_new_dir {
-                scan_roots(std::slice::from_ref(&canonical), &excluded)
+                scan_roots_cancellable(
+                    std::slice::from_ref(&canonical),
+                    &excluded,
+                    &AtomicU64::new(1),
+                    1,
+                )
             } else {
-                Vec::new()
+                None
             };
 
             let mut guard = self.data.write();
-            guard.upsert(entry);
-            for child in subtree {
-                guard.upsert(child);
+            guard.upsert(&canonical, is_dir, size, modified);
+            if let Some(sub) = subtree {
+                for child in &sub.entries {
+                    let pb = sub.path_bytes(child);
+                    guard.upsert_raw(pb, child.is_dir, child.size, child.modified_secs);
+                }
             }
             let count = guard.entries.len();
             drop(guard);
@@ -334,14 +492,20 @@ impl GlobalIndex {
     pub fn remove_path(&self, path: &Path) {
         let canonical = canonicalize_parent_preserve_leaf(path);
         let mut guard = self.data.write();
-        let key = if guard.path_to_idx.contains_key(&canonical) {
+        let key = if guard
+            .find_idx(canonical.as_os_str().as_bytes())
+            .is_some()
+        {
             canonical
-        } else if guard.path_to_idx.contains_key(path) {
+        } else if guard.find_idx(path.as_os_str().as_bytes()).is_some() {
             path.to_path_buf()
         } else {
             return;
         };
-        let is_dir = guard.entries[guard.path_to_idx[&key]].is_dir;
+        let Some(idx) = guard.find_idx(key.as_os_str().as_bytes()) else {
+            return;
+        };
+        let is_dir = guard.entries[idx].is_dir;
         if is_dir {
             guard.remove_prefix(&key);
         } else {
@@ -411,7 +575,7 @@ impl GlobalIndex {
         }
     }
 
-    /// 内存毫秒级模糊匹配查询（支持取消与 Top-K 部分排序）
+    /// 内存毫秒级模糊匹配查询（连续竞技场缓存友好 + 大索引自动多核并行分片 + Top-K 部分排序）
     pub fn search(
         &self,
         query: &SearchQuery,
@@ -428,6 +592,15 @@ impl GlobalIndex {
         }
 
         let guard = self.data.read();
+        let total_entries = guard.entries.len();
+        if total_entries == 0 {
+            return SearchResultSet {
+                hits: Vec::new(),
+                total_matched: 0,
+                elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
+            };
+        }
+
         let pattern = if query.terms.is_empty() {
             None
         } else {
@@ -440,54 +613,65 @@ impl GlobalIndex {
         };
         let match_full_path = query.terms.contains('/');
 
-        let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
-        let mut utf32_buf = Vec::with_capacity(256);
-        let mut scored: Vec<(u32, usize)> = Vec::with_capacity(limit.min(512));
-        let mut total_matched = 0usize;
+        let (mut scored, total_matched) = if total_entries < PARALLEL_SEARCH_THRESHOLD {
+            search_range(
+                &guard,
+                0..total_entries,
+                query,
+                pattern.as_ref(),
+                match_full_path,
+                limit,
+                cancel,
+            )
+        } else {
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(8);
+            let chunk = total_entries.div_ceil(threads);
+            let data_ref: &IndexData = &guard;
+            let pat_ref = pattern.as_ref();
 
-        for (i, entry) in guard.entries.iter().enumerate() {
-            if (i & 4095) == 0 && cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            if !query.matches_filters(entry.is_dir, entry.ext_str(), entry.size) {
-                continue;
-            }
-
-            if let Some(pat) = &pattern {
-                let final_score = if match_full_path {
-                    entry.path.to_str().and_then(|path_str| {
-                        utf32_buf.clear();
-                        let full_hay = Utf32Str::new(path_str, &mut utf32_buf);
-                        pat.score(full_hay, &mut matcher)
-                    })
-                } else {
-                    // 无 `/` 时仅匹配文件名，避免命中 `/Users/<用户名>` 或临时目录父路径产生大量噪声
-                    let name = entry.name_str();
-                    utf32_buf.clear();
-                    let hay = Utf32Str::new(name, &mut utf32_buf);
-                    pat.score(hay, &mut matcher).map(|s| s.saturating_add(100))
-                };
-
-                if let Some(score) = final_score {
-                    total_matched += 1;
-                    scored.push((score, i));
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(threads);
+                for t in 0..threads {
+                    let start = t * chunk;
+                    if start >= total_entries {
+                        break;
+                    }
+                    let end = (start + chunk).min(total_entries);
+                    handles.push(s.spawn(move || {
+                        search_range(
+                            data_ref,
+                            start..end,
+                            query,
+                            pat_ref,
+                            match_full_path,
+                            limit,
+                            cancel,
+                        )
+                    }));
                 }
-            } else {
-                total_matched += 1;
-                if scored.len() < limit {
-                    scored.push((1, i));
+
+                let mut merged = Vec::with_capacity(limit.saturating_mul(2));
+                let mut matched_sum = 0usize;
+                for h in handles {
+                    if let Ok((part, part_matched)) = h.join() {
+                        matched_sum += part_matched;
+                        merged.extend(part);
+                    }
                 }
-            }
-        }
+                (merged, matched_sum)
+            })
+        };
 
         let cmp = |a: &(u32, usize), b: &(u32, usize)| {
             b.0.cmp(&a.0)
                 .then_with(|| guard.entries[b.1].is_dir.cmp(&guard.entries[a.1].is_dir))
                 .then_with(|| {
                     guard.entries[a.1]
-                        .name_str()
-                        .len()
-                        .cmp(&guard.entries[b.1].name_str().len())
+                        .name_len()
+                        .cmp(&guard.entries[b.1].name_len())
                 })
         };
 
@@ -500,7 +684,7 @@ impl GlobalIndex {
         let hits = scored
             .into_iter()
             .map(|(score, idx)| SearchHit {
-                entry: guard.entries[idx].to_file_entry(),
+                entry: guard.to_file_entry(&guard.entries[idx]),
                 score,
             })
             .collect();
@@ -513,9 +697,78 @@ impl GlobalIndex {
     }
 }
 
-pub fn scan_roots(roots: &[PathBuf], excluded: &[String]) -> Vec<IndexedEntry> {
-    let dummy_gen = AtomicU64::new(1);
-    scan_roots_cancellable(roots, excluded, &dummy_gen, 1).unwrap_or_default()
+fn search_range(
+    data: &IndexData,
+    range: std::ops::Range<usize>,
+    query: &SearchQuery,
+    pattern: Option<&Pattern>,
+    match_full_path: bool,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> (Vec<(u32, usize)>, usize) {
+    let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+    let mut utf32_buf = Vec::with_capacity(256);
+    let trim_cap = limit.saturating_mul(4).max(256);
+    let mut scored: Vec<(u32, usize)> = Vec::with_capacity(limit.min(512));
+    let mut total_matched = 0usize;
+
+    let cmp = |a: &(u32, usize), b: &(u32, usize)| {
+        b.0.cmp(&a.0)
+            .then_with(|| data.entries[b.1].is_dir.cmp(&data.entries[a.1].is_dir))
+            .then_with(|| {
+                data.entries[a.1]
+                    .name_len()
+                    .cmp(&data.entries[b.1].name_len())
+            })
+    };
+
+    for (local_i, i) in range.enumerate() {
+        if (local_i & 4095) == 0 && cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let entry = &data.entries[i];
+        if !query.matches_filters(entry.is_dir, data.ext_str(entry), entry.size) {
+            continue;
+        }
+
+        if let Some(pat) = pattern {
+            let final_score = if match_full_path {
+                data.path_str(entry).and_then(|path_str| {
+                    utf32_buf.clear();
+                    let full_hay = Utf32Str::new(path_str, &mut utf32_buf);
+                    pat.score(full_hay, &mut matcher)
+                })
+            } else if let Some(name) = data.name_str(entry) {
+                // 无 `/` 时仅匹配文件名，避免命中 `/Users/<用户名>` 或临时目录父路径产生大量噪声
+                utf32_buf.clear();
+                let hay = Utf32Str::new(name, &mut utf32_buf);
+                pat.score(hay, &mut matcher).map(|s| s.saturating_add(100))
+            } else {
+                None
+            };
+
+            if let Some(score) = final_score {
+                total_matched += 1;
+                scored.push((score, i));
+                if scored.len() >= trim_cap {
+                    scored.select_nth_unstable_by(limit, cmp);
+                    scored.truncate(limit);
+                }
+            }
+        } else {
+            total_matched += 1;
+            if scored.len() < limit {
+                scored.push((1, i));
+            }
+        }
+    }
+
+    if scored.len() > limit {
+        scored.select_nth_unstable_by(limit, cmp);
+        scored.truncate(limit);
+    }
+
+    (scored, total_matched)
 }
 
 /// 仅规范化父目录并保留末级文件名，绝不跟随末级符号链接（避免把软链接误解析为其指向目标）
@@ -593,8 +846,8 @@ fn scan_roots_cancellable(
     excluded: &[String],
     gen_counter: &AtomicU64,
     expected_gen: u64,
-) -> Option<Vec<IndexedEntry>> {
-    let mut results = Vec::with_capacity(16_384);
+) -> Option<IndexData> {
+    let mut data = IndexData::with_capacity(16_384, 16_384 * 64);
     let matcher = Arc::new(ExcludedMatcher::new(excluded));
 
     for root in normalize_roots(roots) {
@@ -626,10 +879,10 @@ fn scan_roots_cancellable(
                 Ok(m) => (if is_dir { 0 } else { m.len() }, m.modified().ok()),
                 Err(_) => (0, None),
             };
-            results.push(IndexedEntry::from_path_and_meta(path, is_dir, size, modified));
+            data.upsert(&path, is_dir, size, modified);
         }
     }
-    Some(results)
+    Some(data)
 }
 
 #[cfg(test)]
@@ -637,27 +890,91 @@ pub fn is_excluded(path: &Path, excluded: &[String]) -> bool {
     ExcludedMatcher::new(excluded).is_excluded(path)
 }
 
-pub fn save_snapshot(path: &Path, entries: &[IndexedEntry], gen_id: u64) -> Result<()> {
+/// 流式写入 RVL2 紧凑快照，仅占 64 KB 写缓冲，零额外大内存拷贝
+fn save_snapshot_data(path: &Path, data: &IndexData, gen_id: u64) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension(format!("bin.{gen_id}.tmp"));
-    let mut bytes = Vec::with_capacity(entries.len() * 48);
-    bytes.extend_from_slice(SNAPSHOT_MAGIC);
-    let body = postcard::to_stdvec(entries)?;
-    bytes.extend_from_slice(&body);
-    std::fs::write(&tmp, bytes)?;
+    let file = File::create(&tmp)?;
+    let mut w = BufWriter::with_capacity(64 * 1024, file);
+    w.write_all(SNAPSHOT_MAGIC)?;
+    w.write_all(&(data.path_arena.len() as u64).to_le_bytes())?;
+    w.write_all(&(data.entries.len() as u64).to_le_bytes())?;
+    w.write_all(&data.path_arena)?;
+    let mut rec = [0u8; COMPACT_RECORD_BYTES];
+    for entry in &data.entries {
+        entry.write_le(&mut rec);
+        w.write_all(&rec)?;
+    }
+    w.flush()?;
+    drop(w);
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
-pub fn load_snapshot(path: &Path) -> Result<Vec<IndexedEntry>> {
-    let bytes = std::fs::read(path)?;
-    if bytes.len() < SNAPSHOT_MAGIC.len() || &bytes[..4] != SNAPSHOT_MAGIC {
+/// 流式加载 RVL2 快照：仅需 3 次大块分配，零逐条 PathBuf 反序列化
+fn load_snapshot_data(path: &Path) -> Result<IndexData> {
+    let file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    if file_len < 20 {
+        anyhow::bail!("快照文件过短");
+    }
+    let mut r = BufReader::with_capacity(64 * 1024, file);
+    let mut header = [0u8; 20];
+    r.read_exact(&mut header)?;
+    if &header[0..4] != SNAPSHOT_MAGIC {
         anyhow::bail!("快照版本不匹配");
     }
-    let entries: Vec<IndexedEntry> = postcard::from_bytes(&bytes[4..])?;
-    Ok(entries)
+    let arena_len = u64::from_le_bytes(header[4..12].try_into().unwrap());
+    let entry_count = u64::from_le_bytes(header[12..20].try_into().unwrap());
+    let expected_len = entry_count
+        .checked_mul(COMPACT_RECORD_BYTES as u64)
+        .and_then(|n| n.checked_add(arena_len))
+        .and_then(|n| n.checked_add(20))
+        .ok_or_else(|| anyhow::anyhow!("快照头长度溢出"))?;
+    if expected_len != file_len || arena_len > 4 * 1024 * 1024 * 1024 || entry_count > 100_000_000 {
+        anyhow::bail!("快照文件完整性校验失败");
+    }
+
+    let mut path_arena = vec![0u8; arena_len as usize];
+    r.read_exact(&mut path_arena)?;
+
+    let count = entry_count as usize;
+    let mut entries = Vec::with_capacity(count);
+    let mut path_hash_to_idx = HashMap::with_capacity(count);
+    let mut hash_collisions = Vec::new();
+
+    let mut rec = [0u8; COMPACT_RECORD_BYTES];
+    for idx in 0..count {
+        r.read_exact(&mut rec)?;
+        let entry = CompactEntry::read_le(&rec);
+        let end = entry
+            .path_start
+            .checked_add(entry.path_len as u64)
+            .ok_or_else(|| anyhow::anyhow!("快照路径偏移溢出"))?;
+        if end > arena_len
+            || entry.name_rel > entry.path_len
+            || (entry.ext_rel != u16::MAX && entry.ext_rel > entry.path_len)
+        {
+            anyhow::bail!("快照记录越界");
+        }
+        let pb = &path_arena[entry.path_start as usize..end as usize];
+        let h = fnv1a_64(pb);
+        entries.push(entry);
+        if let std::collections::hash_map::Entry::Vacant(slot) = path_hash_to_idx.entry(h) {
+            slot.insert(idx as u32);
+        } else {
+            hash_collisions.push((h, idx as u32));
+        }
+    }
+
+    Ok(IndexData {
+        path_arena,
+        entries,
+        path_hash_to_idx,
+        hash_collisions,
+    })
 }
 
 #[cfg(test)]
@@ -693,8 +1010,8 @@ mod tests {
         assert_eq!(res.hits[0].entry.name, "tab_bar.rs");
 
         // 快照持久化可正确恢复
-        let loaded = load_snapshot(&cache_file).unwrap();
-        assert!(loaded.iter().any(|e| e.name_str() == "main.rs"));
+        let loaded = load_snapshot_data(&cache_file).unwrap();
+        assert!(loaded.entries.iter().any(|e| loaded.name_str(e) == Some("main.rs")));
 
         // 重命名非空文件夹后，内部子文件依然可被全局搜索命中，且父目录名不会误匹配内部不相关文件
         let old_dir = root.join("src/ui");
@@ -768,18 +1085,18 @@ mod tests {
         let dir = tempdir().unwrap();
         let cache_file = dir.path().join("perf.bin");
         let index = GlobalIndex::new(Vec::new(), Vec::new(), cache_file);
-        let mut entries = Vec::with_capacity(10_000);
+        let mut data = IndexData::with_capacity(10_001, 10_001 * 64);
         for i in 0..10_000 {
             let p = PathBuf::from(format!("/Users/demo/project_{}/src/module_{i}.rs", i % 50));
-            entries.push(IndexedEntry::from_path_and_meta(p, false, 1024, None));
+            data.upsert(&p, false, 1024, None);
         }
-        entries.push(IndexedEntry::from_path_and_meta(
-            PathBuf::from("/Users/demo/reveal/src/browser_tab_manager.rs"),
+        data.upsert(
+            Path::new("/Users/demo/reveal/src/browser_tab_manager.rs"),
             false,
             4096,
             None,
-        ));
-        *index.data.write() = IndexData::from_entries(entries);
+        );
+        *index.data.write() = data;
 
         let cancel = AtomicBool::new(false);
         let res = index.search(&SearchQuery::parse("btab ext:rs"), 50, &cancel);
@@ -790,5 +1107,166 @@ mod tests {
             "1 万条索引搜索耗时过长: {:.2}ms",
             res.elapsed_ms
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn current_phys_footprint_mb() -> f64 {
+        unsafe extern "C" {
+            fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u8) -> i32;
+        }
+        // RUSAGE_INFO_V4 = 4, ri_phys_footprint 位于偏移 72 字节
+        let mut buf = [0u8; 512];
+        let pid = std::process::id() as i32;
+        let rc = unsafe { proc_pid_rusage(pid, 4, buf.as_mut_ptr()) };
+        if rc == 0 {
+            let bytes = u64::from_ne_bytes(buf[72..80].try_into().unwrap());
+            bytes as f64 / (1024.0 * 1024.0)
+        } else {
+            -1.0
+        }
+    }
+
+    fn build_synthetic_data(count: usize) -> IndexData {
+        let exts = ["rs", "ts", "tsx", "md", "json", "png", "pdf", "toml", "swift", "zip"];
+        let modules = [
+            "workspace", "browser_tabs", "search_engine", "liquid_glass",
+            "transfer_queue", "icon_cache", "fs_watcher", "quick_look",
+            "config_store", "keybindings",
+        ];
+        let mut data = IndexData::with_capacity(count, count * 72);
+        for i in 0..count {
+            let ext = exts[i % exts.len()];
+            let module = modules[(i / 17) % modules.len()];
+            let is_dir = i % 15 == 0;
+            let p = if is_dir {
+                format!(
+                    "/Users/bench/Projects/org_{}/repo_{}/src/{}/sub_{}",
+                    i % 12,
+                    (i / 12) % 40,
+                    module,
+                    i
+                )
+            } else {
+                format!(
+                    "/Users/bench/Projects/org_{}/repo_{}/src/{}/component_{}.{ext}",
+                    i % 12,
+                    (i / 12) % 40,
+                    module,
+                    i
+                )
+            };
+            let size = if is_dir { 0 } else { ((i as u64 % 500) + 1) * 1024 };
+            data.upsert_raw(p.as_bytes(), is_dir, size, 1_700_000_000);
+        }
+        if count > 0 {
+            data.upsert_raw(
+                b"/Users/bench/Projects/reveal/src/ui/browser_tab_manager.rs",
+                false,
+                24_576,
+                1_700_000_000,
+            );
+        }
+        data
+    }
+
+    fn percentile(sorted: &[f64], p: f64) -> f64 {
+        if sorted.is_empty() {
+            return 0.0;
+        }
+        let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+        sorted[idx.min(sorted.len() - 1)]
+    }
+
+    #[test]
+    #[ignore]
+    fn stress_benchmark_suite() {
+        let cancel = AtomicBool::new(false);
+        let queries = [
+            ("fuzzy_name", SearchQuery::parse("btab")),
+            ("fuzzy_ext", SearchQuery::parse("btab ext:rs")),
+            ("filter_size", SearchQuery::parse("is:file ext:png size:>100kb")),
+            ("full_path", SearchQuery::parse("reveal/ui/tab")),
+        ];
+
+        println!("=== GLOBAL INDEX BENCHMARK (OPTIMIZED RVL2 + PARALLEL) ===");
+        for &n in &[10_000usize, 100_000, 500_000, 1_000_000] {
+            let dir = tempdir().unwrap();
+            let cache_file = dir.path().join("bench_index.bin");
+            let raw = build_synthetic_data(n);
+
+            let t_save = Instant::now();
+            save_snapshot_data(&cache_file, &raw, 1).unwrap();
+            let save_ms = t_save.elapsed().as_secs_f64() * 1000.0;
+            let file_mb = std::fs::metadata(&cache_file).unwrap().len() as f64 / (1024.0 * 1024.0);
+            drop(raw);
+
+            let mem_before = current_phys_footprint_mb();
+            let t_load = Instant::now();
+            let loaded = load_snapshot_data(&cache_file).unwrap();
+            let index = GlobalIndex::new(Vec::new(), Vec::new(), cache_file.clone());
+            *index.data.write() = loaded;
+            let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+            let mem_after = current_phys_footprint_mb();
+
+            println!(
+                "SCALE={n} snapshot_mb={file_mb:.2} save_ms={save_ms:.1} load_ms={load_ms:.1} mem_before_mb={mem_before:.1} mem_after_mb={mem_after:.1} mem_delta_mb={:.1}",
+                (mem_after - mem_before).max(0.0)
+            );
+
+            for (label, q) in &queries {
+                let _ = index.search(q, 500, &cancel);
+                let mut times = Vec::with_capacity(20);
+                let mut matched = 0usize;
+                for _ in 0..20 {
+                    let t = Instant::now();
+                    let res = index.search(q, 500, &cancel);
+                    times.push(t.elapsed().as_secs_f64() * 1000.0);
+                    matched = res.total_matched;
+                }
+                times.sort_by(|a, b| a.total_cmp(b));
+                let mean = times.iter().sum::<f64>() / times.len() as f64;
+                let p50 = percentile(&times, 0.50);
+                let p95 = percentile(&times, 0.95);
+                let p99 = percentile(&times, 0.99);
+                let qps = if mean > 0.0 { 1000.0 / mean } else { 0.0 };
+                println!(
+                    "  QUERY={label:<12} matched={matched:<8} p50_ms={p50:.2} p95_ms={p95:.2} p99_ms={p99:.2} mean_ms={mean:.2} qps={qps:.1}"
+                );
+            }
+            drop(index);
+        }
+
+        println!("=== SCOPED FOLDER BENCHMARK ===");
+        for &n in &[1_000usize, 10_000, 30_000] {
+            let dir = tempdir().unwrap();
+            let root = dir.path().join("scoped_tree");
+            let dirs_count = (n / 50).max(1);
+            for d in 0..dirs_count {
+                std::fs::create_dir_all(root.join(format!("pkg_{}/src/mod_{}", d % 20, d))).unwrap();
+            }
+            for i in 0..n {
+                let d = i % dirs_count;
+                let ext = if i % 10 == 0 { "rs" } else if i % 5 == 0 { "ts" } else { "txt" };
+                let p = root.join(format!("pkg_{}/src/mod_{}/file_{i}.{ext}", d % 20, d));
+                std::fs::write(p, b"reveal bench").unwrap();
+            }
+            std::fs::write(root.join("pkg_0/src/mod_0/browser_tab_target.rs"), b"target").unwrap();
+
+            let q_scoped = SearchQuery::parse("btab ext:rs");
+            let _ = crate::search::scoped::search_folder(&root, &q_scoped, 500, &cancel);
+
+            let mut times = Vec::with_capacity(10);
+            let mut hits = 0usize;
+            for _ in 0..10 {
+                let t = Instant::now();
+                let res = crate::search::scoped::search_folder(&root, &q_scoped, 500, &cancel);
+                times.push(t.elapsed().as_secs_f64() * 1000.0);
+                hits = res.total_matched;
+            }
+            times.sort_by(|a, b| a.total_cmp(b));
+            let p50 = percentile(&times, 0.50);
+            let p95 = percentile(&times, 0.95);
+            println!("SCOPED_FILES={n} hits={hits} p50_ms={p50:.2} p95_ms={p95:.2}");
+        }
     }
 }
