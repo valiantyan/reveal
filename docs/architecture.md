@@ -14,6 +14,11 @@
 | macOS 原生桥接 | `src/macos/` | `NSWorkspace` 图标/打开、SF Symbol 渲染缓存、`NSPasteboard` 跨应用剪贴板、`qlmanage` Quick Look、TCC 跳转 | `model`（及 `gpui::RenderImage`） |
 | 领域模型 | `src/model/` | `FileEntry`、排序规约、`TabBarModel` / `TabState` / `TabKind` 等纯 Rust 状态与格式化工具 | 无内部模块依赖 |
 
+### 硬性架构约束
+- **单向依赖 DAG**：`model` 最底层零内部依赖；`config`/`fs`/`search`/`macos` 禁止反向依赖 `ui`（`macos/icons.rs` 仅允许构造 `gpui::RenderImage` 数据对象）。
+- **独立 `Entity<T>` 隔离**：新增内置页面（`reveal://*`）或包含 `Entity<TextInput>` 的模态弹窗，必须实现为独立 GPUI `Entity<T>`，自管输入框与主题同步，通过 `EventEmitter` 向上通信，禁止向 `WorkspaceView` 追加跨页面字段。
+- **文件体量上限**：生产代码软上限 **600–800 行**，硬评审阈值 **1,000 行**（`src/search/index.rs` 竞技场核心含压测套件除外，仅在零额外堆分配前提下增量维护）。
+
 ## 2. `src/ui/` 组件化目录边界
 
 `src/ui/` 采用「独立 GPUI `Entity<T>` 页面/弹窗 + 单向 `EventEmitter` 事件流 + 职责清晰的主壳层子模块」混合分层：

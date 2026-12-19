@@ -5,10 +5,8 @@
 <!-- 如 Closes #12，无则留空 -->
 
 ## 架构与不变量自查
-- [ ] 遵守 `AGENTS.md` 单向模块依赖，未引入反向耦合或新的 `WorkspaceView` 跨页字段
-- [ ] 未在主线程新增阻塞磁盘 I/O
-- [ ] 持久化写入遵循原子落盘（`tmp -> fsync -> .bak -> rename`）且兼容既有格式
-- [ ] 焦点隔离（`Workspace && !TextInput` / `ModalOpen`）与浮层 `Esc` 层级未破坏
+- [ ] 遵守 `docs/architecture.md` 单向模块依赖、Entity 边界与文件体量上限
+- [ ] 遵守 `docs/invariants.md`（零主线程阻塞 I/O、原子落盘、焦点与 `Esc` 层级、软链接保真）
 
 ## 验证记录
 - [ ] 已运行 `./scripts/check.sh`（fmt / clippy / test 全绿）
