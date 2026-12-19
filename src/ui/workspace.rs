@@ -15,6 +15,12 @@ use crate::model::{
 };
 use crate::search::{GlobalIndex, IndexStatus, SearchQuery, SearchResultSet, search_folder};
 use crate::ui::actions::*;
+use crate::ui::components::{sf_icon, sync_input_colors};
+use crate::ui::modals::{SettingsModal, SettingsModalEvent};
+use crate::ui::pages::{
+    BookmarksPage, BookmarksPageEvent, SessionPageSnapshot, SessionTabRow, SessionsPage,
+    SessionsPageEvent,
+};
 use crate::ui::text_input::{InputEvent, TextInput};
 use crate::ui::theme::ThemeColors;
 use gpui::{
@@ -140,29 +146,17 @@ pub struct WorkspaceView {
     path_input: Entity<TextInput>,
     pub(crate) pending_select_path: Option<PathBuf>,
 
-    // 收藏夹书签页状态
-    pub(crate) bm_filter_input: Entity<TextInput>,
-    pub(crate) bm_selected_group: Option<String>,
-    pub(crate) bm_editing_id: Option<u64>,
-    pub(crate) bm_title_input: Entity<TextInput>,
-    pub(crate) bm_path_input: Entity<TextInput>,
-    pub(crate) bm_group_input: Entity<TextInput>,
-    pub(crate) bm_show_in_bar: bool,
-
-    // 会话记录管理页状态
-    pub(crate) session_add_input: Entity<TextInput>,
-    pub(crate) session_add_pinned: bool,
-    pub(crate) session_editing_tab_id: Option<TabId>,
-    pub(crate) session_edit_input: Entity<TextInput>,
+    // 独立 GPUI Entity 子视图（自管 TextInput 与表单状态，通过 EventEmitter 向上通信）
+    bookmarks_page: Entity<BookmarksPage>,
+    sessions_page: Entity<SessionsPage>,
+    pub(crate) settings_modal: Entity<SettingsModal>,
 
     // 原地重命名
     renaming_path: Option<PathBuf>,
     rename_input: Entity<TextInput>,
 
-    // 索引设置弹窗
+    // 索引设置弹窗显示开关
     pub(crate) show_settings: bool,
-    pub(crate) add_root_input: Entity<TextInput>,
-    pub(crate) add_exclude_input: Entity<TextInput>,
 
     // 浮层与交互反馈
     pub(crate) context_menu: Option<ContextMenuState>,
@@ -260,17 +254,157 @@ impl WorkspaceView {
             TextInput::new("输入绝对路径并按 Enter 跳转...", cx).with_select_all_on_click(true)
         });
         let rename_input = cx.new(|cx| TextInput::new("输入新名称...", cx));
-        let add_root_input = cx.new(|cx| TextInput::new("添加索引目录路径，如 /opt", cx));
-        let add_exclude_input = cx.new(|cx| TextInput::new("添加排除目录名，如 .venv", cx));
-        let bm_filter_input = cx.new(|cx| TextInput::new("搜索书签名称、路径或分组...", cx));
-        let bm_title_input = cx.new(|cx| TextInput::new("名称（可选）", cx));
-        let bm_path_input = cx.new(|cx| TextInput::new("目标绝对路径，如 ~/Projects", cx));
-        let bm_group_input = cx.new(|cx| TextInput::new("分组（默认分组）", cx));
-        let session_add_input =
-            cx.new(|cx| TextInput::new("输入要记录并打开的文件夹绝对路径...", cx));
-        let session_edit_input = cx.new(|cx| TextInput::new("修改为新的绝对路径...", cx));
+
+        let initial_session_snapshot = Self::build_session_snapshot(&tab_bar);
+        let bookmarks_page = cx.new(|cx| {
+            BookmarksPage::new(
+                Arc::clone(&services.bookmarks),
+                Arc::clone(&services.icons),
+                cfg.theme,
+                window,
+                cx,
+            )
+        });
+        let sessions_page = cx.new(|cx| {
+            SessionsPage::new(
+                Arc::clone(&services.icons),
+                cfg.theme,
+                initial_session_snapshot,
+                window,
+                cx,
+            )
+        });
+        let settings_modal = cx.new(|cx| {
+            SettingsModal::new(
+                Arc::clone(&services.config),
+                Arc::clone(&services.index),
+                cfg.theme,
+                window,
+                cx,
+            )
+        });
 
         let mut subscriptions = Vec::new();
+
+        subscriptions.push(cx.subscribe_in(
+            &bookmarks_page,
+            window,
+            |this, _, event: &BookmarksPageEvent, window, cx| match event {
+                BookmarksPageEvent::OpenPath { path, in_new_tab } => {
+                    this.open_bookmark_path(path.clone(), *in_new_tab, window, cx);
+                }
+                BookmarksPageEvent::OpenFileLocation(path) => {
+                    this.open_and_select_file(path.clone(), true, window, cx);
+                }
+                BookmarksPageEvent::BookmarksChanged => cx.notify(),
+                BookmarksPageEvent::Toast { message, is_error } => {
+                    this.show_toast(message.clone(), *is_error, cx);
+                }
+                BookmarksPageEvent::RequestWorkspaceFocus => {
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &sessions_page,
+            window,
+            |this, _, event: &SessionsPageEvent, window, cx| match event {
+                SessionsPageEvent::SwitchTab(id) => this.switch_to_tab(*id, window, cx),
+                SessionsPageEvent::TogglePin(id) => this.toggle_pin_tab(*id, cx),
+                SessionsPageEvent::MoveTab { id, offset } => {
+                    if this.tab_bar.move_tab_by_offset(*id, *offset) {
+                        this.save_session_or_toast(cx);
+                        cx.notify();
+                    }
+                }
+                SessionsPageEvent::RemoveTab(id) => {
+                    this.close_tab_by_id(
+                        *id,
+                        true,
+                        Some("已删除会话记录并更新 session.json"),
+                        window,
+                        cx,
+                    );
+                }
+                SessionsPageEvent::AddTab { raw_path, pinned } => {
+                    this.add_session_tab(raw_path, *pinned, window, cx);
+                }
+                SessionsPageEvent::CommitEditTab { id, raw_path } => {
+                    this.commit_session_tab_path(*id, raw_path, window, cx);
+                }
+                SessionsPageEvent::ReloadFromDisk => {
+                    this.reload_session_from_disk(window, cx);
+                }
+                SessionsPageEvent::OpenFileLocation(path) => {
+                    this.open_and_select_file(path.clone(), true, window, cx);
+                }
+                SessionsPageEvent::RequestWorkspaceFocus => {
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &settings_modal,
+            window,
+            |this, _, event: &SettingsModalEvent, window, cx| match event {
+                SettingsModalEvent::AddRoot(path) => {
+                    let expanded = path.clone();
+                    this.update_index_config(
+                        |c| {
+                            if !c.index_roots.contains(&expanded) {
+                                c.index_roots.push(expanded.clone());
+                            }
+                        },
+                        "已添加索引目录并触发增量扫描",
+                        cx,
+                    );
+                }
+                SettingsModalEvent::RemoveRoot(path) => {
+                    let target = path.clone();
+                    this.update_index_config(
+                        |c| c.index_roots.retain(|x| x != &target),
+                        "已移除索引目录并重建索引",
+                        cx,
+                    );
+                }
+                SettingsModalEvent::AddExclude(rule) => {
+                    let r = rule.clone();
+                    this.update_index_config(
+                        |c| {
+                            if !c.excluded_dirs.contains(&r) {
+                                c.excluded_dirs.push(r.clone());
+                            }
+                        },
+                        "已更新排除规则并重建索引",
+                        cx,
+                    );
+                }
+                SettingsModalEvent::RemoveExclude(rule) => {
+                    let target = rule.clone();
+                    this.update_index_config(
+                        |c| c.excluded_dirs.retain(|x| x != &target),
+                        "已移除排除规则并重建索引",
+                        cx,
+                    );
+                }
+                SettingsModalEvent::RebuildIndex => {
+                    this.services.index.spawn_background_rebuild();
+                    this.show_toast("已触发后台全量重建索引", false, cx);
+                }
+                SettingsModalEvent::Toast { message, is_error } => {
+                    this.show_toast(message.clone(), *is_error, cx);
+                }
+                SettingsModalEvent::Close => {
+                    this.show_settings = false;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
+            },
+        ));
 
         subscriptions.push(cx.subscribe_in(
             &search_input,
@@ -313,69 +447,6 @@ impl WorkspaceView {
             }
         }));
 
-        for input in [&bm_title_input, &bm_path_input, &bm_group_input] {
-            subscriptions.push(cx.subscribe_in(
-                input,
-                window,
-                |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::Submit(_) | InputEvent::SubmitCmd(_) => {
-                        this.submit_bookmark_form(window, cx);
-                    }
-                    InputEvent::Escape => {
-                        this.cancel_edit_bookmark(window, cx);
-                    }
-                    InputEvent::Changed(_) => {}
-                },
-            ));
-        }
-
-        subscriptions.push(cx.subscribe_in(
-            &bm_filter_input,
-            window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Changed(_) => cx.notify(),
-                InputEvent::Escape => {
-                    this.bm_filter_input.update(cx, |i, cx| i.set_value("", cx));
-                    window.focus(&this.focus_handle, cx);
-                    cx.notify();
-                }
-                _ => {}
-            },
-        ));
-
-        subscriptions.push(cx.subscribe_in(
-            &session_add_input,
-            window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Submit(_) | InputEvent::SubmitCmd(_) => {
-                    this.submit_add_session_tab(window, cx);
-                }
-                InputEvent::Escape => {
-                    this.session_add_input
-                        .update(cx, |i, cx| i.set_value("", cx));
-                    window.focus(&this.focus_handle, cx);
-                    cx.notify();
-                }
-                InputEvent::Changed(_) => {}
-            },
-        ));
-
-        subscriptions.push(cx.subscribe_in(
-            &session_edit_input,
-            window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Submit(_) | InputEvent::SubmitCmd(_) => {
-                    this.commit_session_path_edit(window, cx);
-                }
-                InputEvent::Escape => {
-                    this.session_editing_tab_id = None;
-                    window.focus(&this.focus_handle, cx);
-                    cx.notify();
-                }
-                InputEvent::Changed(_) => {}
-            },
-        ));
-
         subscriptions.push(cx.subscribe_in(
             &rename_input,
             window,
@@ -389,64 +460,6 @@ impl WorkspaceView {
                     cx.notify();
                 }
                 InputEvent::Changed(_) => {}
-            },
-        ));
-
-        subscriptions.push(cx.subscribe_in(
-            &add_root_input,
-            window,
-            |this, input, event: &InputEvent, window, cx| match event {
-                InputEvent::Submit(raw) => {
-                    let expanded = parse_user_path(raw);
-                    if expanded.is_dir() {
-                        this.update_index_config(
-                            |c| {
-                                if !c.index_roots.contains(&expanded) {
-                                    c.index_roots.push(expanded.clone());
-                                }
-                            },
-                            "已添加索引目录并触发增量扫描",
-                            cx,
-                        );
-                        input.update(cx, |i, cx| i.set_value("", cx));
-                    } else {
-                        this.show_toast("目录不存在，请检查路径", true, cx);
-                    }
-                }
-                InputEvent::Escape => {
-                    this.show_settings = false;
-                    window.focus(&this.focus_handle, cx);
-                    cx.notify();
-                }
-                _ => {}
-            },
-        ));
-
-        subscriptions.push(cx.subscribe_in(
-            &add_exclude_input,
-            window,
-            |this, input, event: &InputEvent, window, cx| match event {
-                InputEvent::Submit(raw) => {
-                    let rule = raw.trim().to_string();
-                    if !rule.is_empty() {
-                        this.update_index_config(
-                            |c| {
-                                if !c.excluded_dirs.contains(&rule) {
-                                    c.excluded_dirs.push(rule.clone());
-                                }
-                            },
-                            "已更新排除规则并重建索引",
-                            cx,
-                        );
-                        input.update(cx, |i, cx| i.set_value("", cx));
-                    }
-                }
-                InputEvent::Escape => {
-                    this.show_settings = false;
-                    window.focus(&this.focus_handle, cx);
-                    cx.notify();
-                }
-                _ => {}
             },
         ));
 
@@ -478,22 +491,12 @@ impl WorkspaceView {
             search_cancel: Arc::new(AtomicBool::new(false)),
             path_input,
             pending_select_path: None,
-            bm_filter_input,
-            bm_selected_group: None,
-            bm_editing_id: None,
-            bm_title_input,
-            bm_path_input,
-            bm_group_input,
-            bm_show_in_bar: true,
-            session_add_input,
-            session_add_pinned: false,
-            session_editing_tab_id: None,
-            session_edit_input,
+            bookmarks_page,
+            sessions_page,
+            settings_modal,
             renaming_path: None,
             rename_input,
             show_settings: false,
-            add_root_input,
-            add_exclude_input,
             context_menu: None,
             active_transfers: HashMap::new(),
             conflict_queue: VecDeque::new(),
@@ -719,9 +722,7 @@ impl WorkspaceView {
         }
         let prev_active = self.tab_bar.active_id;
         if self.tab_bar.close_tab(id, false) {
-            if self.session_editing_tab_id == Some(id) {
-                self.session_editing_tab_id = None;
-            }
+            self.sessions_page.update(cx, |p, _| p.clear_editing_if(id));
             if self.tab_bar.active_id != prev_active {
                 self.reload_active_tab(cx);
             } else {
@@ -2010,9 +2011,9 @@ impl WorkspaceView {
         } else if self.show_settings {
             self.show_settings = false;
             window.focus(&self.focus_handle, cx);
-        } else if self.renaming_path.is_some() || self.session_editing_tab_id.is_some() {
+        } else if self.renaming_path.is_some() || self.sessions_page.read(cx).is_editing() {
             self.renaming_path = None;
-            self.session_editing_tab_id = None;
+            self.sessions_page.update(cx, |p, _| p.clear_editing());
             window.focus(&self.focus_handle, cx);
         } else if self.search_results.is_some() && !self.tab_bar.active().is_search_tab() {
             self.clear_live_search(window, cx);
@@ -2041,28 +2042,217 @@ impl WorkspaceView {
         size_px: f32,
         fallback: &'static str,
     ) -> AnyElement {
-        if let Some(icon) =
-            self.services
-                .icons
-                .sf_symbol(symbol, tint_rgb, size_px.round().max(10.0) as u32)
+        sf_icon(&self.services.icons, symbol, tint_rgb, size_px, fallback)
+    }
+
+    pub(crate) fn prune_stale_session_edit(&self, cx: &mut Context<Self>) {
+        if let Some(edit_id) = self.sessions_page.read(cx).editing_tab_id()
+            && !self.tab_bar.tabs.iter().any(|t| t.id == edit_id)
         {
-            img(icon)
-                .w(px(size_px))
-                .h(px(size_px))
-                .flex_shrink_0()
-                .into_any_element()
-        } else {
-            div()
-                .w(px(size_px))
-                .h(px(size_px))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(rgb(tint_rgb))
-                .child(fallback)
-                .into_any_element()
+            self.sessions_page.update(cx, |p, _| p.clear_editing());
         }
+    }
+
+    fn build_session_snapshot(tab_bar: &TabBarModel) -> SessionPageSnapshot {
+        let active_id = tab_bar.active_id;
+        SessionPageSnapshot {
+            rows: tab_bar
+                .tabs
+                .iter()
+                .map(|tab| SessionTabRow {
+                    id: tab.id,
+                    title: tab.title(),
+                    address: tab.address_display(),
+                    pinned: tab.pinned,
+                    is_active: tab.id == active_id,
+                    is_directory: tab.is_directory_tab(),
+                })
+                .collect(),
+            pinned_count: tab_bar.pinned_count(),
+        }
+    }
+
+    pub(crate) fn open_bookmark_path(
+        &mut self,
+        path: PathBuf,
+        in_new_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if is_browsable_dir(&path) {
+            self.navigate_to(path, in_new_tab, cx);
+            window.focus(&self.focus_handle, cx);
+        } else if path.exists() {
+            self.open_and_select_file(path, in_new_tab, window, cx);
+        } else {
+            self.show_toast(format!("书签路径不存在: {}", path.display()), true, cx);
+        }
+    }
+
+    pub(crate) fn toggle_bookmark_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let (added, save_res) = {
+            let mut store = self.services.bookmarks.write();
+            let added = store.toggle_path(path.clone());
+            let res = store.save();
+            (added, res)
+        };
+        if let Err(err) = save_res {
+            self.show_toast(format!("保存 bookmarks.json 失败: {err}"), true, cx);
+        } else if added {
+            self.show_toast(format!("已加入收藏夹: {}", path.display()), false, cx);
+        } else {
+            self.show_toast(format!("已从收藏夹移除: {}", path.display()), false, cx);
+        }
+    }
+
+    fn add_session_tab(
+        &mut self,
+        raw: &str,
+        pinned: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = parse_user_path(raw);
+        if raw.is_empty() || !path.is_absolute() {
+            self.show_toast("请输入以 / 或 ~ 开头的绝对路径", true, cx);
+            return;
+        }
+        if !is_browsable_dir(&path) {
+            self.show_toast(format!("文件夹不存在: {}", path.display()), true, cx);
+            return;
+        }
+        let vm = self.tab_bar.active().view_mode;
+        let new_id = self.tab_bar.open_directory_tab(path, vm, false);
+        if pinned {
+            self.tab_bar.toggle_pin(new_id);
+        }
+        self.sessions_page.update(cx, |p, cx| p.clear_add_input(cx));
+        self.sync_watched_dirs();
+        window.focus(&self.focus_handle, cx);
+        match self.save_session() {
+            Ok(()) => self.show_toast("已新增会话文件夹记录并落盘 session.json", false, cx),
+            Err(err) => self.show_toast(format!("写入 session.json 失败: {err}"), true, cx),
+        }
+    }
+
+    fn commit_session_tab_path(
+        &mut self,
+        id: TabId,
+        raw: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = parse_user_path(raw);
+        if raw.is_empty() || !path.is_absolute() {
+            self.show_toast("请输入以 / 或 ~ 开头的绝对路径", true, cx);
+            return;
+        }
+        if !is_browsable_dir(&path) {
+            self.show_toast(format!("目录不存在: {}", path.display()), true, cx);
+            return;
+        }
+        if self.tab_bar.update_tab_path(id, path) {
+            self.sessions_page.update(cx, |p, _| p.clear_editing());
+            if self.tab_bar.active_id == id {
+                self.reload_active_tab(cx);
+            }
+            self.sync_watched_dirs();
+            window.focus(&self.focus_handle, cx);
+            match self.save_session() {
+                Ok(()) => self.show_toast("已更新会话路径并同步 session.json", false, cx),
+                Err(err) => self.show_toast(format!("写入 session.json 失败: {err}"), true, cx),
+            }
+        }
+    }
+
+    fn reload_session_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let disk = match SessionState::load_strict() {
+            Ok(s) => s,
+            Err(err) => {
+                self.show_toast(
+                    format!("解析 session.json 失败（未覆盖磁盘）: {err}"),
+                    true,
+                    cx,
+                );
+                return;
+            }
+        };
+
+        // 按本窗口在已排序会话表中的序号定位对应窗口，避免多窗口互相覆写
+        let win_idx = self.session_window_index();
+        let Some(win_session) = disk.windows.get(win_idx).cloned() else {
+            self.show_toast(
+                format!(
+                    "session.json 中不存在第 {} 个窗口记录（共 {} 个窗口）",
+                    win_idx + 1,
+                    disk.windows.len()
+                ),
+                true,
+                cx,
+            );
+            return;
+        };
+
+        let active_idx = win_session.active_index;
+        match TabBarModel::from_restored(win_session.into_tab_states(), active_idx) {
+            Some(new_bar) => {
+                self.tab_bar = new_bar;
+                self.sessions_page.update(cx, |p, _| p.clear_editing());
+                self.reload_active_tab(cx);
+                self.sync_watched_dirs();
+                // 仅更新内存会话映射，绝不立刻回写覆盖用户刚手工编辑的磁盘文件
+                let snapshot =
+                    WindowSession::from_tabs(&self.tab_bar.tabs, self.tab_bar.active_index());
+                self.services
+                    .window_sessions
+                    .write()
+                    .insert(self.window_id, snapshot);
+                window.focus(&self.focus_handle, cx);
+                self.show_toast("已从磁盘 session.json 热重载当前窗口标签页", false, cx);
+            }
+            None => {
+                self.show_toast(
+                    "session.json 中当前窗口没有有效的绝对路径标签记录",
+                    true,
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// 导航到指定文件所在的父目录并高亮选中该文件（用于地址栏输入文件路径 / 定位 JSON 文件）
+    pub(crate) fn open_and_select_file(
+        &mut self,
+        file_path: PathBuf,
+        in_new_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(parent) = file_path.parent().map(PathBuf::from) else {
+            return;
+        };
+        if !is_browsable_dir(&parent) {
+            return;
+        }
+        self.pending_select_path = Some(file_path);
+        if in_new_tab {
+            let vm = self.tab_bar.active().view_mode;
+            self.tab_bar.open_directory_tab(parent, vm, true);
+        } else if self.search_results.is_none()
+            && matches!(&self.tab_bar.active().kind, TabKind::Directory(cur) if *cur == parent)
+        {
+            self.apply_pending_select();
+            self.sync_address_bar(cx);
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+            return;
+        } else {
+            self.tab_bar.active_mut().navigate(parent);
+        }
+        self.reload_active_tab(cx);
+        self.sync_watched_dirs();
+        self.save_session_or_toast(cx);
+        window.focus(&self.focus_handle, cx);
     }
 
     fn sidebar_symbol_for_path(path: &Path, colors: ThemeColors) -> (&'static str, u32) {
@@ -3971,53 +4161,29 @@ impl WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 右键菜单、弹窗打开，或已卸载的内置页输入框仍持焦时，统一收回焦点防止快捷键失效
+        // 右键菜单、弹窗打开，或已卸载的内置页/设置弹窗输入框仍持焦时，统一收回焦点防止快捷键失效
         let stale_bm_focus = !self.tab_bar.active().is_bookmarks_tab()
-            && [
-                &self.bm_filter_input,
-                &self.bm_title_input,
-                &self.bm_path_input,
-                &self.bm_group_input,
-            ]
-            .iter()
-            .any(|i| i.read(cx).focus_handle(cx).is_focused(window));
+            && self.bookmarks_page.read(cx).has_focused_input(window, cx);
         let stale_ses_focus = !self.tab_bar.active().is_sessions_tab()
-            && [&self.session_add_input, &self.session_edit_input]
-                .iter()
-                .any(|i| i.read(cx).focus_handle(cx).is_focused(window));
+            && self.sessions_page.read(cx).has_focused_input(window, cx);
+        let stale_settings_focus =
+            !self.show_settings && self.settings_modal.read(cx).has_focused_input(window, cx);
         if (self.context_menu.is_some()
             || !self.conflict_queue.is_empty()
             || self.confirm_perm_delete.is_some()
             || stale_bm_focus
-            || stale_ses_focus)
+            || stale_ses_focus
+            || stale_settings_focus)
             && !self.focus_handle.is_focused(window)
         {
             window.focus(&self.focus_handle, cx);
         }
         let colors = ThemeColors::resolve(self.theme_mode, window.appearance());
-
-        for input in [
-            &self.search_input,
-            &self.path_input,
-            &self.rename_input,
-            &self.add_root_input,
-            &self.add_exclude_input,
-            &self.bm_filter_input,
-            &self.bm_title_input,
-            &self.bm_path_input,
-            &self.bm_group_input,
-            &self.session_add_input,
-            &self.session_edit_input,
-        ] {
-            input.update(cx, |i, _| {
-                i.set_colors(
-                    colors.text_primary,
-                    colors.text_muted,
-                    colors.selection_bg.opacity(0.4),
-                    colors.accent,
-                );
-            });
-        }
+        sync_input_colors(
+            &[&self.search_input, &self.path_input, &self.rename_input],
+            colors,
+            cx,
+        );
 
         let current_dir = self.tab_bar.active().current_dir().clone();
         let view_mode = self.tab_bar.active().view_mode;
@@ -4083,9 +4249,18 @@ impl Render for WorkspaceView {
                 ViewMode::Grid => self.render_grid_view(colors, window, cx),
             }
         } else if self.tab_bar.active().is_bookmarks_tab() {
-            self.render_bookmarks_page(colors, cx)
+            let mode = self.theme_mode;
+            self.bookmarks_page
+                .update(cx, |p, _| p.set_theme_mode(mode));
+            self.bookmarks_page.clone().into_any_element()
         } else if self.tab_bar.active().is_sessions_tab() {
-            self.render_sessions_page(colors, cx)
+            let mode = self.theme_mode;
+            let snapshot = Self::build_session_snapshot(&self.tab_bar);
+            self.sessions_page.update(cx, |p, _| {
+                p.set_theme_mode(mode);
+                p.sync_snapshot(snapshot);
+            });
+            self.sessions_page.clone().into_any_element()
         } else {
             match view_mode {
                 ViewMode::List => self.render_list_view(colors, cx),
@@ -4093,6 +4268,11 @@ impl Render for WorkspaceView {
             }
         };
 
+        if self.show_settings {
+            let mode = self.theme_mode;
+            self.settings_modal
+                .update(cx, |m, _| m.set_theme_mode(mode));
+        }
         let overlays = self.render_overlays(colors, window, cx);
 
         div()

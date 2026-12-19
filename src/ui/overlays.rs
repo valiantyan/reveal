@@ -21,8 +21,8 @@ impl WorkspaceView {
         if let Some(el) = self.render_transfer_pill(colors, cx) {
             layers.push(el);
         }
-        if let Some(el) = self.render_settings_modal(colors, cx) {
-            layers.push(el);
+        if self.show_settings {
+            layers.push(self.settings_modal.clone().into_any_element());
         }
         if let Some(el) = self.render_perm_delete_dialog(colors, cx) {
             layers.push(el);
@@ -224,11 +224,7 @@ impl WorkspaceView {
                                 let prev_active = this.tab_bar.active_id;
                                 this.tab_bar.close_other_tabs(tab_id);
                                 this.context_menu = None;
-                                if let Some(edit_id) = this.session_editing_tab_id
-                                    && !this.tab_bar.tabs.iter().any(|t| t.id == edit_id)
-                                {
-                                    this.session_editing_tab_id = None;
-                                }
+                                this.prune_stale_session_edit(cx);
                                 if this.tab_bar.active_id != prev_active {
                                     this.reload_active_tab(cx);
                                 } else {
@@ -246,11 +242,7 @@ impl WorkspaceView {
                                 let prev_active = this.tab_bar.active_id;
                                 this.tab_bar.close_tabs_to_right(tab_id);
                                 this.context_menu = None;
-                                if let Some(edit_id) = this.session_editing_tab_id
-                                    && !this.tab_bar.tabs.iter().any(|t| t.id == edit_id)
-                                {
-                                    this.session_editing_tab_id = None;
-                                }
+                                this.prune_stale_session_edit(cx);
                                 if this.tab_bar.active_id != prev_active {
                                     this.reload_active_tab(cx);
                                 } else {
@@ -717,205 +709,6 @@ impl WorkspaceView {
                                             }),
                                         )
                                         .child("永久删除"),
-                                ),
-                        ),
-                )
-                .into_any_element(),
-        )
-    }
-
-    fn render_settings_modal(
-        &self,
-        colors: ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if !self.show_settings {
-            return None;
-        }
-        let cfg = self.services.config.read().clone();
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .bg(colors.backdrop)
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .w(px(520.0))
-                        .p_5()
-                        .rounded(px(16.0))
-                        .bg(colors.surface_bg)
-                        .border_1()
-                        .border_color(colors.glass_border_strong)
-                        .shadow(colors.panel_shadows())
-                        .occlude()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .text_xs()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child("自研全局搜索引擎设置（零 Spotlight）"),
-                                )
-                                .child(
-                                    div()
-                                        .id("close-settings")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(colors.row_hover_bg))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, window, cx| {
-                                                this.show_settings = false;
-                                                window.focus(&this.focus_handle, cx);
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child("关闭"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(div().text_color(colors.text_muted).child("索引根路径"))
-                                .children(cfg.index_roots.into_iter().enumerate().map(
-                                    |(i, root)| {
-                                        let r = root.clone();
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_sm()
-                                            .bg(colors.sidebar_bg)
-                                            .child(root.display().to_string())
-                                            .child(
-                                                div()
-                                                    .id(("rm-root", i))
-                                                    .text_color(colors.danger)
-                                                    .cursor_pointer()
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |this, _, _, cx| {
-                                                            let target = r.clone();
-                                                            this.update_index_config(
-                                                                |c| {
-                                                                    c.index_roots
-                                                                        .retain(|x| x != &target)
-                                                                },
-                                                                "已移除索引目录并重建索引",
-                                                                cx,
-                                                            );
-                                                        }),
-                                                    )
-                                                    .child("移除"),
-                                            )
-                                    },
-                                ))
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(colors.border)
-                                        .child(self.add_root_input.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(div().text_color(colors.text_muted).child("排除目录规则"))
-                                .child(div().flex().flex_wrap().gap_1().children(
-                                    cfg.excluded_dirs.into_iter().enumerate().map(|(i, rule)| {
-                                        let rule_clone = rule.clone();
-                                        div()
-                                            .id(("rm-ex", i))
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .bg(colors.sidebar_bg)
-                                            .border_1()
-                                            .border_color(colors.border)
-                                            .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    let target = rule_clone.clone();
-                                                    this.update_index_config(
-                                                        |c| {
-                                                            c.excluded_dirs.retain(|x| x != &target)
-                                                        },
-                                                        "已移除排除规则并重建索引",
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
-                                            .child(format!("{rule} ×"))
-                                    }),
-                                ))
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(colors.border)
-                                        .child(self.add_exclude_input.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .pt_2()
-                                .border_t_1()
-                                .border_color(colors.border)
-                                .child(format!(
-                                    "当前已索引 {} 条路径",
-                                    self.services.index.entry_count()
-                                ))
-                                .child(
-                                    div()
-                                        .id("rebuild-index-btn")
-                                        .px_3()
-                                        .py_1p5()
-                                        .rounded_full()
-                                        .bg(colors.selection_gradient())
-                                        .border_1()
-                                        .border_color(colors.glass_border_strong)
-                                        .text_color(colors.accent_fg)
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.services.index.spawn_background_rebuild();
-                                                this.show_toast(
-                                                    "已触发后台全量重建索引",
-                                                    false,
-                                                    cx,
-                                                );
-                                            }),
-                                        )
-                                        .child("立即重建索引"),
                                 ),
                         ),
                 )

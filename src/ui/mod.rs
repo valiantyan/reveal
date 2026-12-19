@@ -1,4 +1,6 @@
 pub mod actions;
+mod components;
+mod modals;
 mod overlays;
 mod pages;
 pub mod text_input;
