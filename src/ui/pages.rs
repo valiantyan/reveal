@@ -1038,16 +1038,28 @@ impl WorkspaceView {
         }
 
         let show_in_bar = self.bm_show_in_bar;
-        let (msg, save_res) = {
+        let outcome = {
             let mut store = self.services.bookmarks.write();
-            let msg = if let Some(edit_id) = self.bm_editing_id {
-                store.update(edit_id, title, path, group, show_in_bar);
-                "已更新书签并保存"
+            if let Some(edit_id) = self.bm_editing_id {
+                if !store.update(edit_id, title, path, group, show_in_bar) {
+                    None
+                } else {
+                    Some(("已更新书签并保存", store.save()))
+                }
             } else {
                 store.add(title, path, group, show_in_bar);
-                "已添加书签并保存"
-            };
-            (msg, store.save())
+                Some(("已添加书签并保存", store.save()))
+            }
+        };
+        let Some((msg, save_res)) = outcome else {
+            // 保留表单当前输入内容并退出编辑态，用户可直接点「添加书签」重新保存
+            self.bm_editing_id = None;
+            self.show_toast(
+                "目标书签已不存在，可直接点击「添加书签」重新保存",
+                true,
+                cx,
+            );
+            return;
         };
         self.sync_selected_bookmark_group();
         self.cancel_edit_bookmark(window, cx);

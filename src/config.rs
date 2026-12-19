@@ -288,6 +288,7 @@ impl WindowSession {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BookmarkEntry {
+    #[serde(default)]
     pub id: u64,
     pub title: String,
     pub path: PathBuf,
@@ -357,7 +358,15 @@ impl BookmarkStore {
     }
 
     fn normalize_next_id(&mut self) {
-        let max_id = self.items.iter().map(|b| b.id).max().unwrap_or(0);
+        let mut max_id = self.items.iter().map(|b| b.id).max().unwrap_or(0);
+        let mut seen = std::collections::HashSet::with_capacity(self.items.len());
+        for item in &mut self.items {
+            if item.id == 0 || !seen.insert(item.id) {
+                max_id += 1;
+                item.id = max_id;
+                seen.insert(item.id);
+            }
+        }
         if self.next_id <= max_id {
             self.next_id = max_id + 1;
         }
@@ -759,5 +768,26 @@ mod tests {
         let reloaded = BookmarkStore::load_from(&bm_file);
         assert_eq!(reloaded.items.len(), 1);
         assert_eq!(reloaded.items[0].path, PathBuf::from("/tmp/new"));
+
+        // 手改 JSON 存在重复/0/缺省 id 时自动重编号为唯一 id，避免误删多条或排序失效
+        let dup_json = r#"{
+            "version": 1,
+            "items": [
+                { "id": 2, "title": "A", "path": "/tmp/a" },
+                { "id": 2, "title": "B", "path": "/tmp/b" },
+                { "id": 0, "title": "C", "path": "/tmp/c" },
+                { "title": "D", "path": "/tmp/d" }
+            ]
+        }"#;
+        fs::write(&bm_file, dup_json).unwrap();
+        let mut deduped = BookmarkStore::load_strict_from(&bm_file).unwrap();
+        let ids: std::collections::HashSet<u64> = deduped.items.iter().map(|b| b.id).collect();
+        assert_eq!(ids.len(), 4);
+        assert!(!ids.contains(&0));
+        let first_id = deduped.items[0].id;
+        let second_id = deduped.items[1].id;
+        assert!(deduped.swap_by_id(first_id, second_id));
+        assert!(deduped.remove(first_id));
+        assert_eq!(deduped.items.len(), 3);
     }
 }

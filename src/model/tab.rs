@@ -162,9 +162,12 @@ impl TabState {
         {
             return;
         }
-        self.history.truncate(self.history_index + 1);
-        self.history.push(next.clone());
-        self.history_index = self.history.len() - 1;
+        // 从书签页/会话页/搜索页回到与当前历史节点相同的目录时不压入重复历史记录
+        if self.history.get(self.history_index) != Some(&next) {
+            self.history.truncate(self.history_index + 1);
+            self.history.push(next.clone());
+            self.history_index = self.history.len() - 1;
+        }
         self.kind = TabKind::Directory(next);
         self.clear_selection();
     }
@@ -571,6 +574,10 @@ mod tests {
         let bm2 = bar.open_or_activate_bookmarks(PathBuf::from("/home"), ViewMode::List);
         assert_eq!(bm1, bm2);
         assert_eq!(bar.active().address_display(), "reveal://bookmarks");
+        // 从书签页跳回 fallback_dir 不会压入重复历史导致后退按钮误亮
+        bar.active_mut().navigate(PathBuf::from("/home"));
+        assert!(!bar.active().can_go_back());
+        assert_eq!(bar.active().history.len(), 1);
         assert!(bar.update_tab_path(t1, PathBuf::from("/etc")));
         assert_eq!(bar.tabs.iter().find(|t| t.id == t1).unwrap().current_dir(), &PathBuf::from("/etc"));
         // 不能把普通标签跨组移到固定标签位置
