@@ -147,14 +147,18 @@ impl WorkspaceView {
                     .unwrap_or_default();
                 let tab_dir = tab_snapshot.map(|t| t.current_dir().clone());
                 let is_bookmarked = is_dir
-                    && tab_dir.as_ref().is_some_and(|d| {
-                        self.services.bookmarks.read().find_by_path(d).is_some()
-                    });
+                    && tab_dir
+                        .as_ref()
+                        .is_some_and(|d| self.services.bookmarks.read().find_by_path(d).is_some());
 
                 let mut tab_items = vec![
                     menu_btn(
                         "cm-pin",
-                        if pinned { "取消固定标签" } else { "固定标签页" },
+                        if pinned {
+                            "取消固定标签"
+                        } else {
+                            "固定标签页"
+                        },
                         false,
                     )
                     .on_mouse_down(
@@ -179,9 +183,7 @@ impl WorkspaceView {
                         .into_any_element(),
                 ];
 
-                if is_dir
-                    && let Some(dir) = tab_dir
-                {
+                if is_dir && let Some(dir) = tab_dir {
                     tab_items.push(
                         menu_btn(
                             "cm-bookmark",
@@ -298,7 +300,11 @@ impl WorkspaceView {
                     list.push(
                         menu_btn(
                             "em-bookmark",
-                            if is_bm { "从收藏夹移除" } else { "添加到收藏夹" },
+                            if is_bm {
+                                "从收藏夹移除"
+                            } else {
+                                "添加到收藏夹"
+                            },
                             false,
                         )
                         .on_mouse_down(
@@ -618,14 +624,9 @@ impl WorkspaceView {
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .child("确认永久删除？"),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(colors.text_muted)
-                                .child(format!(
-                                    "将彻底删除选中的 {count} 个项目，不经过废纸篓且无法恢复。"
-                                )),
-                        )
+                        .child(div().text_xs().text_color(colors.text_muted).child(format!(
+                            "将彻底删除选中的 {count} 个项目，不经过废纸篓且无法恢复。"
+                        )))
                         .child(
                             div()
                                 .flex()
@@ -665,7 +666,8 @@ impl WorkspaceView {
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _, _, cx| {
-                                                if let Some(list) = this.confirm_perm_delete.take() {
+                                                if let Some(list) = this.confirm_perm_delete.take()
+                                                {
                                                     let index =
                                                         std::sync::Arc::clone(&this.services.index);
                                                     let origin_tab_id = this.tab_bar.active_id;
@@ -812,7 +814,10 @@ impl WorkspaceView {
                                                         cx.listener(move |this, _, _, cx| {
                                                             let target = r.clone();
                                                             this.update_index_config(
-                                                                |c| c.index_roots.retain(|x| x != &target),
+                                                                |c| {
+                                                                    c.index_roots
+                                                                        .retain(|x| x != &target)
+                                                                },
                                                                 "已移除索引目录并重建索引",
                                                                 cx,
                                                             );
@@ -838,38 +843,34 @@ impl WorkspaceView {
                                 .flex_col()
                                 .gap_1()
                                 .child(div().text_color(colors.text_muted).child("排除目录规则"))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap_1()
-                                        .children(cfg.excluded_dirs.into_iter().enumerate().map(
-                                            |(i, rule)| {
-                                                let rule_clone = rule.clone();
-                                                div()
-                                                    .id(("rm-ex", i))
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded_md()
-                                                    .bg(colors.sidebar_bg)
-                                                    .border_1()
-                                                    .border_color(colors.border)
-                                                    .cursor_pointer()
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |this, _, _, cx| {
-                                                            let target = rule_clone.clone();
-                                                            this.update_index_config(
-                                                                |c| c.excluded_dirs.retain(|x| x != &target),
-                                                                "已移除排除规则并重建索引",
-                                                                cx,
-                                                            );
-                                                        }),
-                                                    )
-                                                    .child(format!("{rule} ×"))
-                                            },
-                                        )),
-                                )
+                                .child(div().flex().flex_wrap().gap_1().children(
+                                    cfg.excluded_dirs.into_iter().enumerate().map(|(i, rule)| {
+                                        let rule_clone = rule.clone();
+                                        div()
+                                            .id(("rm-ex", i))
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .bg(colors.sidebar_bg)
+                                            .border_1()
+                                            .border_color(colors.border)
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    let target = rule_clone.clone();
+                                                    this.update_index_config(
+                                                        |c| {
+                                                            c.excluded_dirs.retain(|x| x != &target)
+                                                        },
+                                                        "已移除排除规则并重建索引",
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(format!("{rule} ×"))
+                                    }),
+                                ))
                                 .child(
                                     div()
                                         .px_2()
@@ -907,7 +908,11 @@ impl WorkspaceView {
                                             MouseButton::Left,
                                             cx.listener(|this, _, _, cx| {
                                                 this.services.index.spawn_background_rebuild();
-                                                this.show_toast("已触发后台全量重建索引", false, cx);
+                                                this.show_toast(
+                                                    "已触发后台全量重建索引",
+                                                    false,
+                                                    cx,
+                                                );
                                             }),
                                         )
                                         .child("立即重建索引"),

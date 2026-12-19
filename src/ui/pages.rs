@@ -53,11 +53,7 @@ fn circle_btn(
         .child(label)
 }
 
-fn input_box(
-    input: Entity<TextInput>,
-    width: Option<Pixels>,
-    colors: ThemeColors,
-) -> gpui::Div {
+fn input_box(input: Entity<TextInput>, width: Option<Pixels>, colors: ThemeColors) -> gpui::Div {
     div()
         .when_some(width, |d, w| d.w(w))
         .when(width.is_none(), |d| d.flex_1())
@@ -143,21 +139,28 @@ impl WorkspaceView {
                         .border_1()
                         .border_color(colors.glass_border)
                         .text_color(colors.text_muted)
-                        .hover(|s| s.bg(colors.control_hover_bg).text_color(colors.text_primary))
+                        .hover(|s| {
+                            s.bg(colors.control_hover_bg)
+                                .text_color(colors.text_primary)
+                        })
                 })
                 .child(label)
         };
 
         let mut group_chips: Vec<AnyElement> = vec![
-            group_chip("bm-group-all".into(), format!("全部 ({total_count})"), selected_group.is_none())
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.bm_selected_group = None;
-                        cx.notify();
-                    }),
-                )
-                .into_any_element(),
+            group_chip(
+                "bm-group-all".into(),
+                format!("全部 ({total_count})"),
+                selected_group.is_none(),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.bm_selected_group = None;
+                    cx.notify();
+                }),
+            )
+            .into_any_element(),
         ];
 
         for (idx, g) in groups.into_iter().enumerate() {
@@ -182,7 +185,9 @@ impl WorkspaceView {
             .enumerate()
             .map(|(row_idx, bm)| {
                 let bm_id = bm.id;
-                let prev_id = row_idx.checked_sub(1).and_then(|i| visible_ids.get(i).copied());
+                let prev_id = row_idx
+                    .checked_sub(1)
+                    .and_then(|i| visible_ids.get(i).copied());
                 let next_id = visible_ids.get(row_idx + 1).copied();
                 let bm_path = bm.path.clone();
                 let bm_path_newtab = bm.path.clone();
@@ -227,7 +232,11 @@ impl WorkspaceView {
                             )
                             .child(self.render_sf_icon(
                                 if in_bar { "star.fill" } else { "star" },
-                                if in_bar { 0xf59e0b } else { colors.icon_muted_rgb },
+                                if in_bar {
+                                    0xf59e0b
+                                } else {
+                                    colors.icon_muted_rgb
+                                },
                                 13.0,
                                 if in_bar { "★" } else { "☆" },
                             )),
@@ -285,12 +294,20 @@ impl WorkspaceView {
                             .items_center()
                             .gap_1()
                             .text_xs()
-                            .child(pill_btn(("bm-newtab", bm_id), "新标签", colors, false).on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.open_bookmark_path(bm_path_newtab.clone(), true, window, cx);
-                                }),
-                            ))
+                            .child(
+                                pill_btn(("bm-newtab", bm_id), "新标签", colors, false)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.open_bookmark_path(
+                                                bm_path_newtab.clone(),
+                                                true,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ),
+                            )
                             .child(circle_btn(("bm-up", bm_id), "↑", colors).on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
@@ -307,17 +324,23 @@ impl WorkspaceView {
                                     }
                                 }),
                             ))
-                            .child(pill_btn(("bm-edit", bm_id), "编辑", colors, false).on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.begin_edit_bookmark(bm_for_edit.clone(), window, cx);
-                                }),
-                            ))
-                            .child(pill_btn(("bm-del", bm_id), "删除", colors, true).on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| this.delete_bookmark(bm_id, cx)),
-                            )),
+                            .child(
+                                pill_btn(("bm-edit", bm_id), "编辑", colors, false).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.begin_edit_bookmark(bm_for_edit.clone(), window, cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                pill_btn(("bm-del", bm_id), "删除", colors, true).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.delete_bookmark(bm_id, cx)
+                                    }),
+                                ),
+                            ),
                     )
                     .into_any_element()
             })
@@ -422,7 +445,11 @@ impl WorkspaceView {
                                 div()
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(colors.text_primary)
-                                    .child(if editing_id.is_some() { "编辑书签" } else { "新建书签" }),
+                                    .child(if editing_id.is_some() {
+                                        "编辑书签"
+                                    } else {
+                                        "新建书签"
+                                    }),
                             )
                             .when(editing_id.is_some(), |d| {
                                 d.child(
@@ -447,9 +474,17 @@ impl WorkspaceView {
                             .items_center()
                             .gap_2()
                             .text_xs()
-                            .child(input_box(self.bm_title_input.clone(), Some(px(152.0)), colors))
+                            .child(input_box(
+                                self.bm_title_input.clone(),
+                                Some(px(152.0)),
+                                colors,
+                            ))
                             .child(input_box(self.bm_path_input.clone(), None, colors))
-                            .child(input_box(self.bm_group_input.clone(), Some(px(136.0)), colors))
+                            .child(input_box(
+                                self.bm_group_input.clone(),
+                                Some(px(136.0)),
+                                colors,
+                            ))
                             .child(
                                 div()
                                     .id("bm-form-bar-check")
@@ -473,7 +508,11 @@ impl WorkspaceView {
                                             cx.notify();
                                         }),
                                     )
-                                    .child(if show_in_bar { "★ 书签栏" } else { "☆ 仅书签页" }),
+                                    .child(if show_in_bar {
+                                        "★ 书签栏"
+                                    } else {
+                                        "☆ 仅书签页"
+                                    }),
                             )
                             .child(
                                 div()
@@ -493,7 +532,11 @@ impl WorkspaceView {
                                             this.submit_bookmark_form(window, cx);
                                         }),
                                     )
-                                    .child(if editing_id.is_some() { "保存修改" } else { "添加书签" }),
+                                    .child(if editing_id.is_some() {
+                                        "保存修改"
+                                    } else {
+                                        "添加书签"
+                                    }),
                             ),
                     ),
             )
@@ -503,7 +546,14 @@ impl WorkspaceView {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(div().flex().items_center().gap_1p5().flex_wrap().children(group_chips))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .children(group_chips),
+                    )
                     .child(
                         div()
                             .w(px(220.0))
@@ -543,7 +593,12 @@ impl WorkspaceView {
                     .child("暂无匹配的收藏夹书签，可在上方新建或在地址栏点击 ☆ 收藏当前文件夹")
                     .into_any_element()
             } else {
-                div().flex().flex_col().gap_1p5().children(rows).into_any_element()
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .children(rows)
+                    .into_any_element()
             })
             .into_any_element()
     }
@@ -994,10 +1049,12 @@ impl WorkspaceView {
     ) {
         self.bm_editing_id = Some(bm.id);
         self.bm_show_in_bar = bm.show_in_bar;
-        self.bm_title_input.update(cx, |i, cx| i.set_value(bm.title, cx));
+        self.bm_title_input
+            .update(cx, |i, cx| i.set_value(bm.title, cx));
         self.bm_path_input
             .update(cx, |i, cx| i.set_value(bm.path.display().to_string(), cx));
-        self.bm_group_input.update(cx, |i, cx| i.set_value(bm.group, cx));
+        self.bm_group_input
+            .update(cx, |i, cx| i.set_value(bm.group, cx));
         let handle = self.bm_title_input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
         cx.notify();
@@ -1054,11 +1111,7 @@ impl WorkspaceView {
         let Some((msg, save_res)) = outcome else {
             // 保留表单当前输入内容并退出编辑态，用户可直接点「添加书签」重新保存
             self.bm_editing_id = None;
-            self.show_toast(
-                "目标书签已不存在，可直接点击「添加书签」重新保存",
-                true,
-                cx,
-            );
+            self.show_toast("目标书签已不存在，可直接点击「添加书签」重新保存", true, cx);
             return;
         };
         self.sync_selected_bookmark_group();
@@ -1114,7 +1167,11 @@ impl WorkspaceView {
                 self.show_toast("已从磁盘重新加载 bookmarks.json", false, cx);
             }
             Err(err) => {
-                self.show_toast(format!("解析 bookmarks.json 失败（未覆盖磁盘）: {err}"), true, cx);
+                self.show_toast(
+                    format!("解析 bookmarks.json 失败（未覆盖磁盘）: {err}"),
+                    true,
+                    cx,
+                );
             }
         }
     }
@@ -1135,7 +1192,8 @@ impl WorkspaceView {
         if self.session_add_pinned {
             self.tab_bar.toggle_pin(new_id);
         }
-        self.session_add_input.update(cx, |i, cx| i.set_value("", cx));
+        self.session_add_input
+            .update(cx, |i, cx| i.set_value("", cx));
         self.sync_watched_dirs();
         window.focus(&self.focus_handle, cx);
         match self.save_session() {
@@ -1204,15 +1262,15 @@ impl WorkspaceView {
         );
     }
 
-    pub(crate) fn reload_session_from_disk(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn reload_session_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let disk = match SessionState::load_strict() {
             Ok(s) => s,
             Err(err) => {
-                self.show_toast(format!("解析 session.json 失败（未覆盖磁盘）: {err}"), true, cx);
+                self.show_toast(
+                    format!("解析 session.json 失败（未覆盖磁盘）: {err}"),
+                    true,
+                    cx,
+                );
                 return;
             }
         };
@@ -1250,7 +1308,11 @@ impl WorkspaceView {
                 self.show_toast("已从磁盘 session.json 热重载当前窗口标签页", false, cx);
             }
             None => {
-                self.show_toast("session.json 中当前窗口没有有效的绝对路径标签记录", true, cx);
+                self.show_toast(
+                    "session.json 中当前窗口没有有效的绝对路径标签记录",
+                    true,
+                    cx,
+                );
             }
         }
     }

@@ -351,7 +351,8 @@ impl WorkspaceView {
                     this.submit_add_session_tab(window, cx);
                 }
                 InputEvent::Escape => {
-                    this.session_add_input.update(cx, |i, cx| i.set_value("", cx));
+                    this.session_add_input
+                        .update(cx, |i, cx| i.set_value("", cx));
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }
@@ -614,9 +615,9 @@ impl WorkspaceView {
                                 this.conflict_queue.retain(|p| p.job_id != job_id);
                                 if affected_dirs.iter().any(|d| {
                                     *d == active_dir
-                                        || active_dir_canon
-                                            .as_ref()
-                                            .is_some_and(|ac| std::fs::canonicalize(d).ok().as_ref() == Some(ac))
+                                        || active_dir_canon.as_ref().is_some_and(|ac| {
+                                            std::fs::canonicalize(d).ok().as_ref() == Some(ac)
+                                        })
                                 }) {
                                     need_refresh = true;
                                 }
@@ -677,9 +678,7 @@ impl WorkspaceView {
         let map = self.services.window_sessions.read();
         let mut keys: Vec<u64> = map.keys().copied().collect();
         keys.sort_unstable();
-        keys.iter()
-            .position(|&k| k == self.window_id)
-            .unwrap_or(0)
+        keys.iter().position(|&k| k == self.window_id).unwrap_or(0)
     }
 
     pub(crate) fn save_session(&self) -> anyhow::Result<()> {
@@ -711,7 +710,11 @@ impl WorkspaceView {
             .find(|t| t.id == id)
             .is_some_and(|t| t.pinned)
         {
-            self.show_toast("固定标签页受保护，点击图钉或右键取消固定后可关闭", false, cx);
+            self.show_toast(
+                "固定标签页受保护，点击图钉或右键取消固定后可关闭",
+                false,
+                cx,
+            );
             return false;
         }
         let prev_active = self.tab_bar.active_id;
@@ -878,9 +881,7 @@ impl WorkspaceView {
     }
 
     fn has_open_modal(&self) -> bool {
-        self.show_settings
-            || self.confirm_perm_delete.is_some()
-            || !self.conflict_queue.is_empty()
+        self.show_settings || self.confirm_perm_delete.is_some() || !self.conflict_queue.is_empty()
     }
 
     pub(crate) fn reload_active_tab(&mut self, cx: &mut Context<Self>) {
@@ -923,12 +924,7 @@ impl WorkspaceView {
         }
     }
 
-    pub(crate) fn navigate_to(
-        &mut self,
-        path: PathBuf,
-        in_new_tab: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn navigate_to(&mut self, path: PathBuf, in_new_tab: bool, cx: &mut Context<Self>) {
         if !is_browsable_dir(&path) {
             open_path(&path);
             return;
@@ -944,12 +940,7 @@ impl WorkspaceView {
         self.save_session_or_toast(cx);
     }
 
-    pub(crate) fn switch_to_tab(
-        &mut self,
-        id: TabId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn switch_to_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_bar.activate(id);
         self.reload_active_tab(cx);
         self.save_session_or_toast(cx);
@@ -971,7 +962,11 @@ impl WorkspaceView {
         if was_pinned {
             self.show_toast("已取消固定标签页，可正常关闭", false, cx);
         } else {
-            self.show_toast("已固定标签页，禁止单独关闭（点击图钉可取消固定）", false, cx);
+            self.show_toast(
+                "已固定标签页，禁止单独关闭（点击图钉可取消固定）",
+                false,
+                cx,
+            );
         }
     }
 
@@ -1119,12 +1114,7 @@ impl WorkspaceView {
                 .map(|h| h.entry.clone())
                 .collect()
         } else {
-            self.entries
-                .iter()
-                .skip(start)
-                .take(len)
-                .cloned()
-                .collect()
+            self.entries.iter().skip(start).take(len).cloned().collect()
         }
     }
 
@@ -1179,7 +1169,11 @@ impl WorkspaceView {
                             .items_center()
                             .gap_3()
                             .child(self.render_sf_icon(
-                                if is_trash { "trash.slash.fill" } else { "lock.shield.fill" },
+                                if is_trash {
+                                    "trash.slash.fill"
+                                } else {
+                                    "lock.shield.fill"
+                                },
                                 colors.accent_rgb,
                                 32.0,
                                 "🔒",
@@ -1752,7 +1746,12 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn on_open_bookmarks(&mut self, _: &OpenBookmarks, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_open_bookmarks(
+        &mut self,
+        _: &OpenBookmarks,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let fallback = self.tab_bar.active().current_dir().clone();
         let vm = self.tab_bar.active().view_mode;
         self.tab_bar.open_or_activate_bookmarks(fallback, vm);
@@ -2042,10 +2041,10 @@ impl WorkspaceView {
         size_px: f32,
         fallback: &'static str,
     ) -> AnyElement {
-        if let Some(icon) = self
-            .services
-            .icons
-            .sf_symbol(symbol, tint_rgb, size_px.round().max(10.0) as u32)
+        if let Some(icon) =
+            self.services
+                .icons
+                .sf_symbol(symbol, tint_rgb, size_px.round().max(10.0) as u32)
         {
             img(icon)
                 .w(px(size_px))
@@ -2199,17 +2198,25 @@ impl WorkspaceView {
                     }))
                     .when(tab.is_directory_tab(), |d| {
                         d.drag_over::<DraggedFiles>(move |style, _, _, _| {
-                            style.border_color(colors.accent).bg(colors.control_hover_bg)
+                            style
+                                .border_color(colors.accent)
+                                .bg(colors.control_hover_bg)
                         })
-                        .on_drop(cx.listener(move |this, drag: &DraggedFiles, window, cx| {
-                            let op = if window.modifiers().alt {
-                                TransferOp::Copy
-                            } else {
-                                TransferOp::Move
-                            };
-                            this.submit_transfer(op, drag.paths.as_ref().clone(), tab_dir.clone());
-                            cx.notify();
-                        }))
+                        .on_drop(cx.listener(
+                            move |this, drag: &DraggedFiles, window, cx| {
+                                let op = if window.modifiers().alt {
+                                    TransferOp::Copy
+                                } else {
+                                    TransferOp::Move
+                                };
+                                this.submit_transfer(
+                                    op,
+                                    drag.paths.as_ref().clone(),
+                                    tab_dir.clone(),
+                                );
+                                cx.notify();
+                            },
+                        ))
                     })
                     .child(
                         // 一键固定 / 取消固定图钉按钮（固定后禁止单独关闭）
@@ -2382,26 +2389,27 @@ impl WorkspaceView {
                 .find_by_path(&current_dir)
                 .is_some();
 
-        let nav_btn = |id: &'static str, symbol: &'static str, fallback: &'static str, enabled: bool| {
-            let tint = if enabled {
-                colors.icon_primary_rgb
-            } else {
-                colors.icon_muted_rgb
+        let nav_btn =
+            |id: &'static str, symbol: &'static str, fallback: &'static str, enabled: bool| {
+                let tint = if enabled {
+                    colors.icon_primary_rgb
+                } else {
+                    colors.icon_muted_rgb
+                };
+                div()
+                    .id(id)
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .when(!enabled, |d| d.opacity(0.42))
+                    .when(enabled, |d| {
+                        d.hover(|s| s.bg(colors.control_hover_bg)).cursor_pointer()
+                    })
+                    .child(self.render_sf_icon(symbol, tint, 13.0, fallback))
             };
-            div()
-                .id(id)
-                .w(px(26.0))
-                .h(px(26.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .when(!enabled, |d| d.opacity(0.42))
-                .when(enabled, |d| {
-                    d.hover(|s| s.bg(colors.control_hover_bg)).cursor_pointer()
-                })
-                .child(self.render_sf_icon(symbol, tint, 13.0, fallback))
-        };
 
         let scope_is_global = self.search_scope == SearchScope::Global;
         let (addr_sym, addr_tint) = if is_bookmarks_tab {
@@ -2589,12 +2597,7 @@ impl WorkspaceView {
                     .border_color(colors.glass_border)
                     .shadow(colors.pill_shadows())
                     .text_xs()
-                    .child(self.render_sf_icon(
-                        "magnifyingglass",
-                        colors.icon_muted_rgb,
-                        12.0,
-                        "?",
-                    ))
+                    .child(self.render_sf_icon("magnifyingglass", colors.icon_muted_rgb, 12.0, "?"))
                     .child(
                         div()
                             .id("search-scope-pill")
@@ -2634,7 +2637,11 @@ impl WorkspaceView {
                                     }
                                 }),
                             )
-                            .child(if scope_is_global { "全局" } else { "当前目录" }),
+                            .child(if scope_is_global {
+                                "全局"
+                            } else {
+                                "当前目录"
+                            }),
                     )
                     .child(
                         div()
@@ -2756,7 +2763,11 @@ impl WorkspaceView {
                                 }),
                             )
                             .child(self.render_sf_icon(
-                                if self.show_hidden { "eye.fill" } else { "eye.slash" },
+                                if self.show_hidden {
+                                    "eye.fill"
+                                } else {
+                                    "eye.slash"
+                                },
                                 if self.show_hidden {
                                     colors.accent_rgb
                                 } else {
@@ -2800,18 +2811,12 @@ impl WorkspaceView {
                                     13.0,
                                     "◐",
                                 ),
-                                ThemeMode::Dark => self.render_sf_icon(
-                                    "moon.fill",
-                                    colors.accent_rgb,
-                                    13.0,
-                                    "☾",
-                                ),
-                                ThemeMode::Light => self.render_sf_icon(
-                                    "sun.max.fill",
-                                    0xf59e0b,
-                                    13.0,
-                                    "☀",
-                                ),
+                                ThemeMode::Dark => {
+                                    self.render_sf_icon("moon.fill", colors.accent_rgb, 13.0, "☾")
+                                }
+                                ThemeMode::Light => {
+                                    self.render_sf_icon("sun.max.fill", 0xf59e0b, 13.0, "☀")
+                                }
                             }),
                     )
                     .child(
@@ -3020,7 +3025,10 @@ impl WorkspaceView {
                     .border_color(colors.glass_border)
                     .text_xs()
                     .text_color(colors.text_muted)
-                    .hover(|s| s.bg(colors.control_hover_bg).text_color(colors.text_primary))
+                    .hover(|s| {
+                        s.bg(colors.control_hover_bg)
+                            .text_color(colors.text_primary)
+                    })
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -3046,11 +3054,7 @@ impl WorkspaceView {
                            is_trash: bool,
                            cx: &mut Context<Self>| {
             let drop_dir = path.clone();
-            let icon_tint = if active {
-                colors.accent_rgb
-            } else {
-                tint_rgb
-            };
+            let icon_tint = if active { colors.accent_rgb } else { tint_rgb };
             div()
                 .id(SharedString::from(id_key))
                 .flex()
@@ -3316,10 +3320,11 @@ impl WorkspaceView {
                     );
                 }
                 Some(None) => {}
-                None if self
-                    .services
-                    .icons
-                    .begin_icon_load(&entry.path, entry.is_dir, icon_tier) =>
+                None if self.services.icons.begin_icon_load(
+                    &entry.path,
+                    entry.is_dir,
+                    icon_tier,
+                ) =>
                 {
                     let icons = Arc::clone(&self.services.icons);
                     let path = entry.path.clone();
@@ -3348,12 +3353,7 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(self.render_sf_icon(
-                        "app.fill",
-                        colors.accent_rgb,
-                        size_px * 0.56,
-                        "⌘",
-                    ))
+                    .child(self.render_sf_icon("app.fill", colors.accent_rgb, size_px * 0.56, "⌘"))
                     .into_any_element(),
             );
         }
@@ -3413,22 +3413,17 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(self.render_sf_icon(
-                        badge.symbol,
-                        badge.accent_rgb,
-                        size_px * 0.62,
-                        "•",
-                    ))
+                    .child(self.render_sf_icon(badge.symbol, badge.accent_rgb, size_px * 0.62, "•"))
                     .into_any_element()
             };
             return wrap_symlink(card);
         }
 
         // 目录（含系统特殊目录徽章）与专有格式回退至 macOS 原生高清双档图标
-        if let Some(icon) = self
-            .services
-            .icons
-            .icon_for_path_sync(&entry.path, entry.is_dir, icon_tier)
+        if let Some(icon) =
+            self.services
+                .icons
+                .icon_for_path_sync(&entry.path, entry.is_dir, icon_tier)
         {
             wrap_symlink(
                 img(icon)
@@ -3438,7 +3433,11 @@ impl WorkspaceView {
                     .into_any_element(),
             )
         } else {
-            let sym = if entry.is_dir { "folder.fill" } else { "doc.fill" };
+            let sym = if entry.is_dir {
+                "folder.fill"
+            } else {
+                "doc.fill"
+            };
             let tint = if entry.is_dir {
                 colors.accent_rgb
             } else {
@@ -3513,29 +3512,21 @@ impl WorkspaceView {
                             .flex_1()
                             .child(sort_header("sort-name", "名称", SortColumn::Name)),
                     )
-                    .child(
-                        div()
-                            .w(px(90.0))
-                            .text_right()
-                            .child(sort_header("sort-size", "大小", SortColumn::Size)),
-                    )
-                    .child(
-                        div()
-                            .w(px(150.0))
-                            .text_right()
-                            .child(if is_search {
-                                div().child("所在路径").into_any_element()
-                            } else {
-                                sort_header("sort-mod", "修改时间", SortColumn::Modified)
-                                    .into_any_element()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .w(px(100.0))
-                            .text_right()
-                            .child(sort_header("sort-kind", "类型", SortColumn::Kind)),
-                    ),
+                    .child(div().w(px(90.0)).text_right().child(sort_header(
+                        "sort-size",
+                        "大小",
+                        SortColumn::Size,
+                    )))
+                    .child(div().w(px(150.0)).text_right().child(if is_search {
+                        div().child("所在路径").into_any_element()
+                    } else {
+                        sort_header("sort-mod", "修改时间", SortColumn::Modified).into_any_element()
+                    }))
+                    .child(div().w(px(100.0)).text_right().child(sort_header(
+                        "sort-kind",
+                        "类型",
+                        SortColumn::Kind,
+                    ))),
             )
             .child(if item_count == 0 {
                 self.render_empty_or_error_state(colors, cx)
@@ -3545,7 +3536,8 @@ impl WorkspaceView {
                     "file-list",
                     item_count,
                     cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                        let entries = this.visible_slice_cloned(range.start, range.end - range.start);
+                        let entries =
+                            this.visible_slice_cloned(range.start, range.end - range.start);
                         // 整批仅计算一次多选拖拽列表，用 Arc 共享避免大目录全选时逐行克隆 Vec<PathBuf>
                         let shared_selected = Arc::new(this.selected_paths());
 
@@ -3686,17 +3678,9 @@ impl WorkspaceView {
                                                 .child(entry.kind_label()),
                                         ),
                                 )
-                                .on_click(cx.listener(
-                                    move |this, ev: &ClickEvent, window, cx| {
-                                        this.handle_entry_click(
-                                            idx,
-                                            p_click.clone(),
-                                            ev,
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                ))
+                                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                                    this.handle_entry_click(idx, p_click.clone(), ev, window, cx);
+                                }))
                                 .on_mouse_down(
                                     MouseButton::Right,
                                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -3718,9 +3702,7 @@ impl WorkspaceView {
                             if browsable {
                                 row = row
                                     .drag_over::<DraggedFiles>(move |style, _, _, _| {
-                                        style
-                                            .rounded(px(8.0))
-                                            .bg(colors.accent.opacity(0.28))
+                                        style.rounded(px(8.0)).bg(colors.accent.opacity(0.28))
                                     })
                                     .on_drop(cx.listener(
                                         move |this, drag: &DraggedFiles, window, cx| {
@@ -3788,7 +3770,8 @@ impl WorkspaceView {
                     let local_end = (local_start + cols).min(visible_slice.len());
                     let mut cells = Vec::with_capacity(cols);
 
-                    for (offset, entry) in visible_slice[local_start..local_end].iter().enumerate() {
+                    for (offset, entry) in visible_slice[local_start..local_end].iter().enumerate()
+                    {
                         let idx = row_idx * cols + offset;
                         let path = entry.path.clone();
                         let browsable = entry.is_browsable_dir();
@@ -3839,17 +3822,9 @@ impl WorkspaceView {
                             })
                             .when(is_cut, |d| d.opacity(0.45))
                             .cursor_pointer()
-                            .on_click(cx.listener(
-                                move |this, ev: &ClickEvent, window, cx| {
-                                    this.handle_entry_click(
-                                        idx,
-                                        p_click.clone(),
-                                        ev,
-                                        window,
-                                        cx,
-                                    );
-                                },
-                            ))
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                                this.handle_entry_click(idx, p_click.clone(), ev, window, cx);
+                            }))
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -3890,33 +3865,29 @@ impl WorkspaceView {
                                 ));
                         }
 
-                        cells.push(
-                            cell.child(icon_el).child(if is_renaming {
-                                div()
-                                    .w_full()
-                                    .px_1()
-                                    .rounded_md()
-                                    .bg(colors.surface_bg)
-                                    .border_1()
-                                    .border_color(colors.accent)
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .text_xs()
-                                    .child(this.rename_input.clone())
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .w_full()
-                                    .text_xs()
-                                    .text_center()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .child(entry.name.clone())
-                                    .into_any_element()
-                            }),
-                        );
+                        cells.push(cell.child(icon_el).child(if is_renaming {
+                            div()
+                                .w_full()
+                                .px_1()
+                                .rounded_md()
+                                .bg(colors.surface_bg)
+                                .border_1()
+                                .border_color(colors.accent)
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .text_xs()
+                                .child(this.rename_input.clone())
+                                .into_any_element()
+                        } else {
+                            div()
+                                .w_full()
+                                .text_xs()
+                                .text_center()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(entry.name.clone())
+                                .into_any_element()
+                        }));
                     }
 
                     rows.push(

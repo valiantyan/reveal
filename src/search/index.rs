@@ -516,10 +516,7 @@ impl GlobalIndex {
     pub fn remove_path(&self, path: &Path) {
         let canonical = canonicalize_parent_preserve_leaf(path);
         let mut guard = self.data.write();
-        let key = if guard
-            .find_idx(canonical.as_os_str().as_bytes())
-            .is_some()
-        {
+        let key = if guard.find_idx(canonical.as_os_str().as_bytes()).is_some() {
             canonical
         } else if guard.find_idx(path.as_os_str().as_bytes()).is_some() {
             path.to_path_buf()
@@ -970,7 +967,8 @@ fn load_snapshot_data(path: &Path) -> Result<IndexData> {
         anyhow::bail!("快照文件完整性校验失败");
     }
 
-    let mut path_arena = Vec::with_capacity((arena_len as usize).saturating_add(ARENA_HEADROOM_BYTES));
+    let mut path_arena =
+        Vec::with_capacity((arena_len as usize).saturating_add(ARENA_HEADROOM_BYTES));
     path_arena.resize(arena_len as usize, 0);
     r.read_exact(&mut path_arena)?;
 
@@ -1036,7 +1034,12 @@ mod tests {
         let cancel = AtomicBool::new(false);
 
         // 排除规则生效：node_modules 不会被收录
-        assert!(index.search(&SearchQuery::parse("ignored"), 50, &cancel).hits.is_empty());
+        assert!(
+            index
+                .search(&SearchQuery::parse("ignored"), 50, &cancel)
+                .hits
+                .is_empty()
+        );
 
         // 模糊匹配 + 扩展名过滤命中
         let res = index.search(&SearchQuery::parse("tab ext:rs"), 50, &cancel);
@@ -1045,7 +1048,12 @@ mod tests {
 
         // 快照持久化可正确恢复
         let loaded = load_snapshot_data(&cache_file).unwrap();
-        assert!(loaded.entries.iter().any(|e| loaded.name_str(e) == Some("main.rs")));
+        assert!(
+            loaded
+                .entries
+                .iter()
+                .any(|e| loaded.name_str(e) == Some("main.rs"))
+        );
 
         // 重命名非空文件夹后，内部子文件依然可被全局搜索命中，且父目录名不会误匹配内部不相关文件
         let old_dir = root.join("src/ui");
@@ -1064,11 +1072,25 @@ mod tests {
         let link = root.join("views_link");
         std::os::unix::fs::symlink(&new_dir, &link).unwrap();
         index.upsert_path(&link);
-        assert_eq!(index.search(&SearchQuery::parse("views_link"), 10, &cancel).hits.len(), 1);
-        index.remove_path(&link);
-        assert!(index.search(&SearchQuery::parse("views_link"), 10, &cancel).hits.is_empty());
         assert_eq!(
-            index.search(&SearchQuery::parse("tab_bar"), 10, &cancel).hits.len(),
+            index
+                .search(&SearchQuery::parse("views_link"), 10, &cancel)
+                .hits
+                .len(),
+            1
+        );
+        index.remove_path(&link);
+        assert!(
+            index
+                .search(&SearchQuery::parse("views_link"), 10, &cancel)
+                .hits
+                .is_empty()
+        );
+        assert_eq!(
+            index
+                .search(&SearchQuery::parse("tab_bar"), 10, &cancel)
+                .hits
+                .len(),
             1,
             "删除目录软链接后原目标目录内子文件必须完好保留在索引中"
         );
@@ -1105,12 +1127,18 @@ mod tests {
         );
         overlap_index.rebuild_blocking();
         assert_eq!(
-            overlap_index.search(&SearchQuery::parse("main.rs"), 10, &cancel).hits.len(),
+            overlap_index
+                .search(&SearchQuery::parse("main.rs"), 10, &cancel)
+                .hits
+                .len(),
             1
         );
         overlap_index.remove_path(&root.join("src/main.rs"));
         assert!(
-            overlap_index.search(&SearchQuery::parse("main.rs"), 10, &cancel).hits.is_empty()
+            overlap_index
+                .search(&SearchQuery::parse("main.rs"), 10, &cancel)
+                .hits
+                .is_empty()
         );
     }
 
@@ -1194,11 +1222,20 @@ mod tests {
     }
 
     fn build_synthetic_data(count: usize) -> IndexData {
-        let exts = ["rs", "ts", "tsx", "md", "json", "png", "pdf", "toml", "swift", "zip"];
+        let exts = [
+            "rs", "ts", "tsx", "md", "json", "png", "pdf", "toml", "swift", "zip",
+        ];
         let modules = [
-            "workspace", "browser_tabs", "search_engine", "liquid_glass",
-            "transfer_queue", "icon_cache", "fs_watcher", "quick_look",
-            "config_store", "keybindings",
+            "workspace",
+            "browser_tabs",
+            "search_engine",
+            "liquid_glass",
+            "transfer_queue",
+            "icon_cache",
+            "fs_watcher",
+            "quick_look",
+            "config_store",
+            "keybindings",
         ];
         let mut data = IndexData::with_capacity(count, count * 72);
         for i in 0..count {
@@ -1222,7 +1259,11 @@ mod tests {
                     i
                 )
             };
-            let size = if is_dir { 0 } else { ((i as u64 % 500) + 1) * 1024 };
+            let size = if is_dir {
+                0
+            } else {
+                ((i as u64 % 500) + 1) * 1024
+            };
             data.upsert_raw(p.as_bytes(), is_dir, size, 1_700_000_000);
         }
         if count > 0 {
@@ -1251,7 +1292,10 @@ mod tests {
         let queries = [
             ("fuzzy_name", SearchQuery::parse("btab")),
             ("fuzzy_ext", SearchQuery::parse("btab ext:rs")),
-            ("filter_size", SearchQuery::parse("is:file ext:png size:>100kb")),
+            (
+                "filter_size",
+                SearchQuery::parse("is:file ext:png size:>100kb"),
+            ),
             ("full_path", SearchQuery::parse("reveal/ui/tab")),
         ];
 
@@ -1309,15 +1353,26 @@ mod tests {
             let root = dir.path().join("scoped_tree");
             let dirs_count = (n / 50).max(1);
             for d in 0..dirs_count {
-                std::fs::create_dir_all(root.join(format!("pkg_{}/src/mod_{}", d % 20, d))).unwrap();
+                std::fs::create_dir_all(root.join(format!("pkg_{}/src/mod_{}", d % 20, d)))
+                    .unwrap();
             }
             for i in 0..n {
                 let d = i % dirs_count;
-                let ext = if i % 10 == 0 { "rs" } else if i % 5 == 0 { "ts" } else { "txt" };
+                let ext = if i % 10 == 0 {
+                    "rs"
+                } else if i % 5 == 0 {
+                    "ts"
+                } else {
+                    "txt"
+                };
                 let p = root.join(format!("pkg_{}/src/mod_{}/file_{i}.{ext}", d % 20, d));
                 std::fs::write(p, b"reveal bench").unwrap();
             }
-            std::fs::write(root.join("pkg_0/src/mod_0/browser_tab_target.rs"), b"target").unwrap();
+            std::fs::write(
+                root.join("pkg_0/src/mod_0/browser_tab_target.rs"),
+                b"target",
+            )
+            .unwrap();
 
             let q_scoped = SearchQuery::parse("btab ext:rs");
             let _ = crate::search::scoped::search_folder(&root, &q_scoped, 500, &cancel);

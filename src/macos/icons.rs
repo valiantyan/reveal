@@ -277,7 +277,12 @@ impl IconCache {
     }
 
     /// 渲染并缓存 macOS 原生 SF Symbol（Retina 2x 采样 + 等比居中 + 目标色染色）
-    pub fn sf_symbol(&self, symbol_name: &str, tint_rgb: u32, size_px: u32) -> Option<Arc<RenderImage>> {
+    pub fn sf_symbol(
+        &self,
+        symbol_name: &str,
+        tint_rgb: u32,
+        size_px: u32,
+    ) -> Option<Arc<RenderImage>> {
         let key = (symbol_name.to_string(), tint_rgb, size_px);
         if let Some(cached) = self.symbols.lock().get(&key).cloned() {
             return cached;
@@ -655,7 +660,10 @@ mod tests {
         let img = image::RgbaImage::from_pixel(32, 32, image::Rgba([255, 0, 0, 255]));
         img.save(&img_path).unwrap();
         assert!(cache.begin_thumbnail_load(&img_path));
-        assert!(!cache.begin_thumbnail_load(&img_path), "进行中的任务不得重复派发");
+        assert!(
+            !cache.begin_thumbnail_load(&img_path),
+            "进行中的任务不得重复派发"
+        );
         assert!(cache.finish_thumbnail_load(&img_path));
         assert!(matches!(cache.lookup_thumbnail(&img_path), Some(Some(_))));
 

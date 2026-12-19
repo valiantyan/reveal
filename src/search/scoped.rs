@@ -71,8 +71,7 @@ pub fn search_folder(
         let ext = if is_dir {
             None
         } else {
-            path.extension()
-                .map(|e| e.to_string_lossy().to_lowercase())
+            path.extension().map(|e| e.to_string_lossy().to_lowercase())
         };
         if let Some(expected_ext) = &query.ext {
             if is_dir {
@@ -88,9 +87,7 @@ pub fn search_folder(
         let score = if let Some(pat) = &pattern {
             utf32_buf.clear();
             let hay = Utf32Str::new(&name, &mut utf32_buf);
-            if !match_full_path
-                && let Some(s) = pat.score(hay, &mut matcher)
-            {
+            if !match_full_path && let Some(s) = pat.score(hay, &mut matcher) {
                 s.saturating_add(100)
             } else {
                 let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();

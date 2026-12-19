@@ -91,7 +91,11 @@ pub fn register_keybindings(cx: &mut App) {
         // 主文件浏览区快捷键（仅在非输入框聚焦时生效，避免拦截空格与 ⌘⌫ 等文本输入）
         KeyBinding::new("enter", OpenSelected, Some("Workspace && !TextInput")),
         KeyBinding::new("f2", RenameSelected, Some("Workspace && !TextInput")),
-        KeyBinding::new("shift-enter", RenameSelected, Some("Workspace && !TextInput")),
+        KeyBinding::new(
+            "shift-enter",
+            RenameSelected,
+            Some("Workspace && !TextInput"),
+        ),
         KeyBinding::new("space", QuickLook, Some("Workspace && !TextInput")),
         KeyBinding::new("backspace", GoUp, Some("Workspace && !TextInput")),
         KeyBinding::new("cmd-[", GoBack, Some("Workspace && !TextInput")),
@@ -105,7 +109,11 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-x", CutFiles, Some("Workspace && !TextInput")),
         KeyBinding::new("cmd-v", PasteFiles, Some("Workspace && !TextInput")),
         KeyBinding::new("cmd-alt-v", MovePasteFiles, Some("Workspace && !TextInput")),
-        KeyBinding::new("cmd-backspace", TrashSelected, Some("Workspace && !TextInput")),
+        KeyBinding::new(
+            "cmd-backspace",
+            TrashSelected,
+            Some("Workspace && !TextInput"),
+        ),
         KeyBinding::new(
             "cmd-alt-backspace",
             PermanentDeleteSelected,

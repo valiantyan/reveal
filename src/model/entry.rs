@@ -35,8 +35,7 @@ impl FileEntry {
         let extension = if is_dir {
             None
         } else {
-            path.extension()
-                .map(|e| e.to_string_lossy().to_lowercase())
+            path.extension().map(|e| e.to_string_lossy().to_lowercase())
         };
 
         Ok(Self {

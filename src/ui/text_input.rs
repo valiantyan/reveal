@@ -405,8 +405,14 @@ impl EntityInputHandler for TextInput {
         let last_layout = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
-            point(bounds.left() + last_layout.x_for_index(range.start), bounds.top()),
-            point(bounds.left() + last_layout.x_for_index(range.end), bounds.bottom()),
+            point(
+                bounds.left() + last_layout.x_for_index(range.start),
+                bounds.top(),
+            ),
+            point(
+                bounds.left() + last_layout.x_for_index(range.end),
+                bounds.bottom(),
+            ),
         ))
     }
 
@@ -594,18 +600,23 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::on_submit))
             .on_action(cx.listener(Self::on_submit_cmd))
             .on_action(cx.listener(Self::on_escape))
-            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                let was_focused = this.focus_handle.is_focused(window);
-                window.focus(&this.focus_handle, cx);
-                if (!was_focused && this.select_all_on_click) || ev.click_count >= 2 {
-                    this.select_all_text(cx);
-                } else if let (Some(bounds), Some(layout)) = (this.last_bounds, this.last_layout.as_ref()) {
-                    let local_x = ev.position.x - bounds.left();
-                    let idx = layout.closest_index_for_x(local_x);
-                    this.move_to(idx, cx);
-                }
-            }))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    let was_focused = this.focus_handle.is_focused(window);
+                    window.focus(&this.focus_handle, cx);
+                    if (!was_focused && this.select_all_on_click) || ev.click_count >= 2 {
+                        this.select_all_text(cx);
+                    } else if let (Some(bounds), Some(layout)) =
+                        (this.last_bounds, this.last_layout.as_ref())
+                    {
+                        let local_x = ev.position.x - bounds.left();
+                        let idx = layout.closest_index_for_x(local_x);
+                        this.move_to(idx, cx);
+                    }
+                }),
+            )
             .w_full()
             .h_full()
             .flex()

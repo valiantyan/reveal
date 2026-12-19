@@ -14,8 +14,7 @@ pub use watcher::DirWatcher;
 
 pub fn list_directory(dir: &Path, show_hidden: bool, sort: SortSpec) -> Result<Vec<FileEntry>> {
     let mut entries = Vec::new();
-    let rd = std::fs::read_dir(dir)
-        .with_context(|| format!("无法读取目录: {}", dir.display()))?;
+    let rd = std::fs::read_dir(dir).with_context(|| format!("无法读取目录: {}", dir.display()))?;
 
     for item in rd.flatten() {
         let path = item.path();
@@ -68,7 +67,10 @@ pub fn rename_entry(from: &Path, new_name: &str) -> Result<PathBuf> {
 
     if std::fs::symlink_metadata(&to).is_ok() {
         // 允许 APFS 大小写不敏感卷上仅修改大小写的重命名（同一 inode）
-        let same_inode = match (std::fs::symlink_metadata(from), std::fs::symlink_metadata(&to)) {
+        let same_inode = match (
+            std::fs::symlink_metadata(from),
+            std::fs::symlink_metadata(&to),
+        ) {
             (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
             _ => false,
         };

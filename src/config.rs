@@ -242,7 +242,8 @@ impl WindowSession {
                         TabState::new_sessions(id, fallback_dir.clone(), pt.view_mode)
                     }
                     (Some(raw), Some(TabKind::Search(search)))
-                        if parse_user_path(raw) == search.base_dir && search.base_dir.is_absolute() =>
+                        if parse_user_path(raw) == search.base_dir
+                            && search.base_dir.is_absolute() =>
                     {
                         TabState::new_search(id, search, pt.view_mode)
                     }
@@ -258,11 +259,14 @@ impl WindowSession {
                     (_, Some(TabKind::Directory(path))) if path.is_absolute() => {
                         TabState::new_directory(id, path, pt.view_mode)
                     }
-                    (_, Some(TabKind::Search(PinnedSearch {
-                        query,
-                        scope,
-                        base_dir,
-                    }))) => TabState::new_search(
+                    (
+                        _,
+                        Some(TabKind::Search(PinnedSearch {
+                            query,
+                            scope,
+                            base_dir,
+                        })),
+                    ) => TabState::new_search(
                         id,
                         PinnedSearch {
                             query,
@@ -322,8 +326,11 @@ impl Default for BookmarkStore {
             items: Vec::new(),
         };
         if let Some(home) = dirs::home_dir() {
-            for (title, sub) in [("桌面", "Desktop"), ("下载", "Downloads"), ("文稿", "Documents")]
-            {
+            for (title, sub) in [
+                ("桌面", "Desktop"),
+                ("下载", "Downloads"),
+                ("文稿", "Documents"),
+            ] {
                 let p = home.join(sub);
                 if p.exists() {
                     store.add(title.into(), p, "常用目录".into(), true);
@@ -746,7 +753,12 @@ mod tests {
         };
 
         let b1 = store.add("项目A".into(), PathBuf::from("/tmp/a"), "工作".into(), true);
-        let b2 = store.add("项目B".into(), PathBuf::from("/tmp/b"), "归档".into(), false);
+        let b2 = store.add(
+            "项目B".into(),
+            PathBuf::from("/tmp/b"),
+            "归档".into(),
+            false,
+        );
         assert_eq!(store.groups(), vec!["工作".to_string(), "归档".to_string()]);
 
         assert!(store.update(
