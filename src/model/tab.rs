@@ -30,6 +30,8 @@ pub struct PinnedSearch {
 pub enum TabKind {
     Directory(PathBuf),
     Search(PinnedSearch),
+    Bookmarks,
+    Sessions,
 }
 
 #[derive(Debug, Clone)]
@@ -78,10 +80,51 @@ impl TabState {
         }
     }
 
+    pub fn new_bookmarks(id: TabId, fallback_dir: PathBuf, view_mode: ViewMode) -> Self {
+        Self {
+            id,
+            pinned: false,
+            kind: TabKind::Bookmarks,
+            history: vec![fallback_dir],
+            history_index: 0,
+            view_mode,
+            sort: SortSpec::default(),
+            selected: HashSet::new(),
+            focus_index: None,
+            anchor_index: None,
+        }
+    }
+
+    pub fn new_sessions(id: TabId, fallback_dir: PathBuf, view_mode: ViewMode) -> Self {
+        Self {
+            id,
+            pinned: false,
+            kind: TabKind::Sessions,
+            history: vec![fallback_dir],
+            history_index: 0,
+            view_mode,
+            sort: SortSpec::default(),
+            selected: HashSet::new(),
+            focus_index: None,
+            anchor_index: None,
+        }
+    }
+
     pub fn title(&self) -> String {
         match &self.kind {
             TabKind::Directory(path) => display_dir_title(path),
             TabKind::Search(s) => format!("搜: {}", s.query),
+            TabKind::Bookmarks => "收藏夹".into(),
+            TabKind::Sessions => "会话记录".into(),
+        }
+    }
+
+    pub fn address_display(&self) -> String {
+        match &self.kind {
+            TabKind::Directory(path) => path.display().to_string(),
+            TabKind::Search(s) => s.base_dir.display().to_string(),
+            TabKind::Bookmarks => "reveal://bookmarks".into(),
+            TabKind::Sessions => "reveal://sessions".into(),
         }
     }
 
@@ -89,11 +132,28 @@ impl TabState {
         match &self.kind {
             TabKind::Directory(path) => path,
             TabKind::Search(s) => &s.base_dir,
+            TabKind::Bookmarks | TabKind::Sessions => &self.history[self.history_index],
         }
     }
 
     pub fn is_search_tab(&self) -> bool {
         matches!(self.kind, TabKind::Search(_))
+    }
+
+    pub fn is_bookmarks_tab(&self) -> bool {
+        matches!(self.kind, TabKind::Bookmarks)
+    }
+
+    pub fn is_sessions_tab(&self) -> bool {
+        matches!(self.kind, TabKind::Sessions)
+    }
+
+    pub fn is_builtin_page(&self) -> bool {
+        matches!(self.kind, TabKind::Bookmarks | TabKind::Sessions)
+    }
+
+    pub fn is_directory_tab(&self) -> bool {
+        matches!(self.kind, TabKind::Directory(_))
     }
 
     pub fn navigate(&mut self, next: PathBuf) {
@@ -239,6 +299,68 @@ impl TabBarModel {
         self.tabs.insert(pos, tab);
         self.active_id = id;
         id
+    }
+
+    /// 打开或激活内置「收藏夹书签页」（避免重复打开多个书签管理标签）
+    pub fn open_or_activate_bookmarks(&mut self, fallback_dir: PathBuf, view_mode: ViewMode) -> TabId {
+        if let Some(existing) = self.tabs.iter().find(|t| t.is_bookmarks_tab()) {
+            let id = existing.id;
+            self.active_id = id;
+            return id;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let tab = TabState::new_bookmarks(id, fallback_dir, view_mode);
+        let pos = (self.active_index() + 1)
+            .max(self.pinned_count())
+            .min(self.tabs.len());
+        self.tabs.insert(pos, tab);
+        self.active_id = id;
+        id
+    }
+
+    /// 打开或激活内置「会话记录管理页」
+    pub fn open_or_activate_sessions(&mut self, fallback_dir: PathBuf, view_mode: ViewMode) -> TabId {
+        if let Some(existing) = self.tabs.iter().find(|t| t.is_sessions_tab()) {
+            let id = existing.id;
+            self.active_id = id;
+            return id;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let tab = TabState::new_sessions(id, fallback_dir, view_mode);
+        let pos = (self.active_index() + 1)
+            .max(self.pinned_count())
+            .min(self.tabs.len());
+        self.tabs.insert(pos, tab);
+        self.active_id = id;
+        id
+    }
+
+    /// 在会话管理页中修改指定标签页路径
+    pub fn update_tab_path(&mut self, id: TabId, path: PathBuf) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        tab.navigate(path);
+        true
+    }
+
+    /// 在同组内（固定组/普通组）按偏移移动标签顺序
+    pub fn move_tab_by_offset(&mut self, id: TabId, delta: isize) -> bool {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
+            return false;
+        };
+        let target = idx as isize + delta;
+        if target < 0 || target as usize >= self.tabs.len() {
+            return false;
+        }
+        let target = target as usize;
+        if self.tabs[idx].pinned != self.tabs[target].pinned {
+            return false;
+        }
+        self.tabs.swap(idx, target);
+        true
     }
 
     pub fn duplicate_tab(&mut self, id: TabId) -> Option<TabId> {
@@ -443,5 +565,15 @@ mod tests {
         // 拖拽重排普通标签
         bar.move_tab(reopened, t1);
         assert_eq!(bar.tabs[1].id, reopened);
+
+        // 内置页签复用与同组调序
+        let bm1 = bar.open_or_activate_bookmarks(PathBuf::from("/home"), ViewMode::List);
+        let bm2 = bar.open_or_activate_bookmarks(PathBuf::from("/home"), ViewMode::List);
+        assert_eq!(bm1, bm2);
+        assert_eq!(bar.active().address_display(), "reveal://bookmarks");
+        assert!(bar.update_tab_path(t1, PathBuf::from("/etc")));
+        assert_eq!(bar.tabs.iter().find(|t| t.id == t1).unwrap().current_dir(), &PathBuf::from("/etc"));
+        // 不能把普通标签跨组移到固定标签位置
+        assert!(!bar.move_tab_by_offset(reopened, -1));
     }
 }
