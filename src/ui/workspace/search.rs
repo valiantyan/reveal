@@ -63,7 +63,9 @@ impl WorkspaceView {
         self.renaming_path = None;
         if raw.trim().is_empty() {
             self.invalidate_pending_search();
-            self.search.results = None;
+            if self.search.results.take().is_some() {
+                self.tab_bar.active_mut().clear_selection();
+            }
             if self.tab_bar.active().is_search_tab() {
                 self.exit_search_tab_to_dir(cx);
             } else {
@@ -166,7 +168,9 @@ impl WorkspaceView {
     pub(super) fn clear_live_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.renaming_path = None;
         self.invalidate_pending_search();
-        self.search.results = None;
+        if self.search.results.take().is_some() {
+            self.tab_bar.active_mut().clear_selection();
+        }
         self.search_input.update(cx, |i, cx| i.set_value("", cx));
         if self.tab_bar.active().is_search_tab() {
             self.exit_search_tab_to_dir(cx);
