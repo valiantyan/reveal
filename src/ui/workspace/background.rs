@@ -244,7 +244,9 @@ impl WorkspaceView {
                         this.load_error = Some(DirLoadError::from_anyhow(dir, &e));
                     }
                 }
-                if let Some(renaming) = this.renaming_path.clone() {
+                if this.search.results.is_none()
+                    && let Some(renaming) = this.renaming_path.clone()
+                {
                     if let Some(idx) = this.entries.iter().position(|e| e.path == renaming) {
                         this.scroll_to_entry(idx, gpui::ScrollStrategy::Nearest);
                     } else if check_renaming {

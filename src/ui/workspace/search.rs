@@ -78,6 +78,7 @@ impl WorkspaceView {
             pinned.scope = scope;
         }
         self.execute_search(raw, scope, base_dir, cx);
+        cx.notify();
     }
 
     pub(super) fn execute_search(
@@ -104,6 +105,14 @@ impl WorkspaceView {
 
             let _ = this.update(cx, |this, cx| {
                 if this.search.is_current(generation) {
+                    if let Some(renaming) = this.renaming_path.clone() {
+                        if let Some(idx) = result.hits.iter().position(|h| h.entry.path == renaming)
+                        {
+                            this.scroll_to_entry(idx, gpui::ScrollStrategy::Nearest);
+                        } else {
+                            this.renaming_path = None;
+                        }
+                    }
                     this.search.results = Some(result);
                     this.tab_bar.active_mut().clear_selection();
                     cx.notify();
