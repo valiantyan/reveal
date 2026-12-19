@@ -1184,7 +1184,8 @@ mod tests {
         assert_eq!(idx1.entry_count(), 1);
         assert!(snapshot_is_fresh(&cache_file, SNAPSHOT_FRESH_TTL));
 
-        // 启动前额外写入一个文件；若冷启动复用新鲜快照，应直接加载 1 条而不触发耗时全盘重扫
+        // 启动前额外写入一个文件；若冷启动复用新鲜快照，应直接加载快照并跳过全盘重扫
+        // 注意：FSEvents 可能在挂载后数毫秒内回放刚写入文件的增量事件，因此通过 rebuild_gen == 0 直接断言未触发重扫
         std::fs::write(root.join("beta_after_snapshot.rs"), "fn b() {}").unwrap();
         let idx2 = GlobalIndex::new(vec![root], Vec::new(), cache_file);
         idx2.start();
@@ -1194,14 +1195,17 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        // 给后台启动线程留出窗口，确认就绪后没有继续进入 rebuild_blocking()
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(idx2.rebuild_gen.load(Ordering::SeqCst), 0);
         assert!(matches!(
             idx2.status(),
             IndexStatus::Ready {
-                count: 1,
+                count,
                 elapsed_ms: 0
-            }
+            } if count >= 1
         ));
-        assert_eq!(idx2.entry_count(), 1);
+        assert!(idx2.entry_count() >= 1);
     }
 
     #[cfg(target_os = "macos")]
