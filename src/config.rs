@@ -242,15 +242,20 @@ impl WindowSession {
                         TabState::new_sessions(id, fallback_dir.clone(), pt.view_mode)
                     }
                     (Some(raw), Some(TabKind::Search(search)))
-                        if parse_user_path(raw) == search.base_dir =>
+                        if parse_user_path(raw) == search.base_dir && search.base_dir.is_absolute() =>
                     {
                         TabState::new_search(id, search, pt.view_mode)
                     }
-                    (Some(raw), _) if !raw.is_empty() => {
-                        TabState::new_directory(id, parse_user_path(raw), pt.view_mode)
+                    (Some(raw), _) => {
+                        let parsed = parse_user_path(raw);
+                        if parsed.is_absolute() {
+                            TabState::new_directory(id, parsed, pt.view_mode)
+                        } else {
+                            return None;
+                        }
                     }
                     // 兼容旧版 session.json（仅包含 kind 字段）
-                    (_, Some(TabKind::Directory(path))) => {
+                    (_, Some(TabKind::Directory(path))) if path.is_absolute() => {
                         TabState::new_directory(id, path, pt.view_mode)
                     }
                     (_, Some(TabKind::Search(PinnedSearch {
@@ -335,11 +340,27 @@ impl BookmarkStore {
 
     pub fn load_from(path: &Path) -> Self {
         let mut store: Self = load_json_with_backup(path).unwrap_or_default();
-        let max_id = store.items.iter().map(|b| b.id).max().unwrap_or(0);
-        if store.next_id <= max_id {
-            store.next_id = max_id + 1;
-        }
+        store.normalize_next_id();
         store
+    }
+
+    /// 严格解析主文件（用于手动“从磁盘重载”，绝不静默回退到旧 .bak 覆盖用户手改内容）
+    pub fn load_strict() -> Result<Self> {
+        Self::load_strict_from(&bookmarks_path())
+    }
+
+    pub fn load_strict_from(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path)?;
+        let mut store: Self = serde_json::from_str(&text)?;
+        store.normalize_next_id();
+        Ok(store)
+    }
+
+    fn normalize_next_id(&mut self) {
+        let max_id = self.items.iter().map(|b| b.id).max().unwrap_or(0);
+        if self.next_id <= max_id {
+            self.next_id = max_id + 1;
+        }
     }
 
     pub fn save(&self) -> Result<()> {
@@ -531,6 +552,17 @@ impl SessionState {
         load_json_with_backup(path).unwrap_or_default()
     }
 
+    /// 严格解析主文件（用于手动“从磁盘重载”，解析失败返回具体行号错误，绝不回退旧 .bak）
+    pub fn load_strict() -> Result<Self> {
+        Self::load_strict_from(&session_path())
+    }
+
+    pub fn load_strict_from(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path)?;
+        let parsed: Self = serde_json::from_str(&text)?;
+        Ok(parsed)
+    }
+
     pub fn save(&self) -> Result<()> {
         self.save_to(&session_path())
     }
@@ -543,7 +575,7 @@ impl SessionState {
     }
 }
 
-/// 防断电原子写盘：写入临时文件 -> fsync -> 滚动保存 .bak 备份 -> 原子替换 -> 目录 fsync
+/// 防断电原子写盘：写入临时文件 -> 单次 fsync 落盘 -> 保留上一版有效 .bak -> 原子替换
 fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -563,26 +595,18 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         f.sync_all()?;
     }
 
-    // 保留上一版有效文件为 .bak，防止极端断电/外部误改导致数据全丢
+    // 上一版主文件此前已落盘，直接轻量保存为 .bak，避免主线程重复触发多余硬件刷盘屏障
     if let Ok(prev) = fs::read(path)
         && serde_json::from_slice::<serde_json::Value>(&prev).is_ok()
     {
         let bak = backup_path_for(path);
         let bak_tmp = path.with_file_name(format!(".{file_name}.bak.tmp.{pid}"));
-        if let Ok(mut bf) = File::create(&bak_tmp)
-            && bf.write_all(&prev).is_ok()
-            && bf.sync_all().is_ok()
-        {
+        if fs::write(&bak_tmp, &prev).is_ok() {
             let _ = fs::rename(&bak_tmp, &bak);
         }
     }
 
     fs::rename(&tmp, path)?;
-    if let Some(parent) = path.parent()
-        && let Ok(dir_handle) = File::open(parent)
-    {
-        let _ = dir_handle.sync_all();
-    }
     Ok(())
 }
 
@@ -660,23 +684,29 @@ mod tests {
         let dir = tempdir().unwrap();
         let ses_file = dir.path().join("session.json");
 
-        // 手工精简编写的 JSON（只需 path 与 pinned）
+        // 手工精简编写的 JSON（只需 path 与 pinned；相对路径与空引号串会被安全跳过）
         let hand_edited = r#"{
             "windows": [{
                 "active_index": 1,
                 "tabs": [
                     { "path": "/tmp", "pinned": true },
+                    { "path": "relative/path" },
+                    { "path": "\"\"" },
                     { "path": "reveal://sessions" }
                 ]
             }]
         }"#;
         fs::write(&ses_file, hand_edited).unwrap();
-        let loaded = SessionState::load_from(&ses_file);
+        let loaded = SessionState::load_strict_from(&ses_file).unwrap();
         let tabs = loaded.windows[0].clone().into_tab_states();
         assert_eq!(tabs.len(), 2);
         assert!(tabs[0].pinned);
         assert_eq!(tabs[0].current_dir(), &PathBuf::from("/tmp"));
         assert!(tabs[1].is_sessions_tab());
+
+        // 严格加载遇到语法错误必须返回 Err，绝不静默回退 .bak
+        fs::write(&ses_file, "{ invalid").unwrap();
+        assert!(SessionState::load_strict_from(&ses_file).is_err());
 
         // 旧版 v1 session.json（无 path，仅 kind）
         let legacy = r#"{

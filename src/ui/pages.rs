@@ -1,12 +1,87 @@
-use crate::config::{BookmarkStore, SessionState, bookmarks_path, parse_user_path, session_path};
+use crate::config::{
+    BookmarkEntry, BookmarkStore, SessionState, WindowSession, bookmarks_path, parse_user_path,
+    session_path,
+};
 use crate::model::{TabId, TabKind};
+use crate::ui::text_input::TextInput;
 use crate::ui::theme::ThemeColors;
 use crate::ui::workspace::{WorkspaceView, is_browsable_dir};
 use gpui::{
-    AnyElement, Context, Focusable, MouseButton, MouseDownEvent, SharedString, Window, div,
-    prelude::*, px,
+    AnyElement, Context, ElementId, Entity, Focusable, Hsla, MouseButton, MouseDownEvent, Pixels,
+    SharedString, Stateful, Window, div, prelude::*, px,
 };
 use std::path::PathBuf;
+
+fn pill_btn(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    colors: ThemeColors,
+    danger: bool,
+) -> Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px_2()
+        .py_1()
+        .rounded_full()
+        .bg(colors.control_bg)
+        .border_1()
+        .border_color(colors.glass_border)
+        .when(danger, |d| d.text_color(colors.danger))
+        .hover(|s| s.bg(colors.control_hover_bg))
+        .cursor_pointer()
+        .child(label.into())
+}
+
+fn circle_btn(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    colors: ThemeColors,
+) -> Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .w(px(24.0))
+        .h(px(24.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(colors.control_bg)
+        .border_1()
+        .border_color(colors.glass_border)
+        .hover(|s| s.bg(colors.control_hover_bg))
+        .cursor_pointer()
+        .child(label)
+}
+
+fn input_box(
+    input: Entity<TextInput>,
+    width: Option<Pixels>,
+    colors: ThemeColors,
+) -> gpui::Div {
+    div()
+        .when_some(width, |d, w| d.w(w))
+        .when(width.is_none(), |d| d.flex_1())
+        .h(px(30.0))
+        .px_2p5()
+        .flex()
+        .items_center()
+        .rounded(px(8.0))
+        .bg(colors.control_bg)
+        .border_1()
+        .border_color(colors.glass_border)
+        .child(input)
+}
+
+fn badge_chip(label: impl Into<SharedString>, text_color: Hsla, colors: ThemeColors) -> gpui::Div {
+    div()
+        .px_1p5()
+        .py_0p5()
+        .rounded_full()
+        .bg(colors.control_bg)
+        .text_xs()
+        .text_color(text_color)
+        .child(label.into())
+}
 
 impl WorkspaceView {
     /// 渲染内置「收藏夹书签页」(reveal://bookmarks)
@@ -18,7 +93,11 @@ impl WorkspaceView {
         let store = self.services.bookmarks.read().clone();
         let groups = store.groups();
         let filter_q = self.bm_filter_input.read(cx).value().trim().to_lowercase();
-        let selected_group = self.bm_selected_group.clone();
+        let selected_group = self
+            .bm_selected_group
+            .as_ref()
+            .filter(|g| groups.contains(g))
+            .cloned();
         let editing_id = self.bm_editing_id;
         let show_in_bar = self.bm_show_in_bar;
         let bm_file_str = bookmarks_path().display().to_string();
@@ -46,28 +125,31 @@ impl WorkspaceView {
         let total_count = store.items.len();
         let bar_count = store.items.iter().filter(|b| b.show_in_bar).count();
 
-        let mut group_chips: Vec<AnyElement> = Vec::new();
-        let all_active = selected_group.is_none();
-        group_chips.push(
+        let group_chip = |id: ElementId, label: String, active: bool| {
             div()
-                .id("bm-group-all")
+                .id(id)
                 .px_2p5()
                 .py_1()
                 .rounded_full()
                 .text_xs()
                 .cursor_pointer()
-                .when(all_active, |d| {
+                .when(active, |d| {
                     d.bg(colors.selection_gradient())
                         .text_color(colors.accent_fg)
                         .font_weight(gpui::FontWeight::MEDIUM)
                 })
-                .when(!all_active, |d| {
+                .when(!active, |d| {
                     d.bg(colors.control_bg)
                         .border_1()
                         .border_color(colors.glass_border)
                         .text_color(colors.text_muted)
                         .hover(|s| s.bg(colors.control_hover_bg).text_color(colors.text_primary))
                 })
+                .child(label)
+        };
+
+        let mut group_chips: Vec<AnyElement> = vec![
+            group_chip("bm-group-all".into(), format!("全部 ({total_count})"), selected_group.is_none())
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
@@ -75,33 +157,14 @@ impl WorkspaceView {
                         cx.notify();
                     }),
                 )
-                .child(format!("全部 ({total_count})"))
                 .into_any_element(),
-        );
+        ];
 
         for (idx, g) in groups.into_iter().enumerate() {
             let is_sel = selected_group.as_deref() == Some(g.as_str());
             let g_click = g.clone();
             group_chips.push(
-                div()
-                    .id(("bm-group-chip", idx))
-                    .px_2p5()
-                    .py_1()
-                    .rounded_full()
-                    .text_xs()
-                    .cursor_pointer()
-                    .when(is_sel, |d| {
-                        d.bg(colors.selection_gradient())
-                            .text_color(colors.accent_fg)
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                    })
-                    .when(!is_sel, |d| {
-                        d.bg(colors.control_bg)
-                            .border_1()
-                            .border_color(colors.glass_border)
-                            .text_color(colors.text_muted)
-                            .hover(|s| s.bg(colors.control_hover_bg).text_color(colors.text_primary))
-                    })
+                group_chip(("bm-group-chip", idx).into(), g, is_sel)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -109,7 +172,6 @@ impl WorkspaceView {
                             cx.notify();
                         }),
                     )
-                    .child(g)
                     .into_any_element(),
             );
         }
@@ -123,7 +185,6 @@ impl WorkspaceView {
                 let bm_for_edit = bm.clone();
                 let is_editing_row = editing_id == Some(bm_id);
                 let in_bar = bm.show_in_bar;
-                let path_exists = bm.path.exists();
 
                 div()
                     .id(("bm-row", bm_id))
@@ -143,7 +204,6 @@ impl WorkspaceView {
                             .hover(|s| s.bg(colors.row_hover_bg))
                     })
                     .child(
-                        // 点击星标切换是否在顶部书签栏显示
                         div()
                             .id(("bm-bar-toggle", bm_id))
                             .w(px(24.0))
@@ -163,11 +223,7 @@ impl WorkspaceView {
                             )
                             .child(self.render_sf_icon(
                                 if in_bar { "star.fill" } else { "star" },
-                                if in_bar {
-                                    0xf59e0b
-                                } else {
-                                    colors.icon_muted_rgb
-                                },
+                                if in_bar { 0xf59e0b } else { colors.icon_muted_rgb },
                                 13.0,
                                 if in_bar { "★" } else { "☆" },
                             )),
@@ -183,10 +239,11 @@ impl WorkspaceView {
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                     this.open_bookmark_path(
                                         bm_path.clone(),
                                         ev.modifiers.platform,
+                                        window,
                                         cx,
                                     );
                                 }),
@@ -203,40 +260,9 @@ impl WorkspaceView {
                                             .text_color(colors.text_primary)
                                             .child(bm.title.clone()),
                                     )
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_full()
-                                            .bg(colors.control_bg)
-                                            .border_1()
-                                            .border_color(colors.glass_border)
-                                            .text_xs()
-                                            .text_color(colors.text_muted)
-                                            .child(bm.group.clone()),
-                                    )
+                                    .child(badge_chip(bm.group.clone(), colors.text_muted, colors))
                                     .when(in_bar, |d| {
-                                        d.child(
-                                            div()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_full()
-                                                .bg(colors.control_bg)
-                                                .text_xs()
-                                                .text_color(colors.accent)
-                                                .child("书签栏"),
-                                        )
-                                    })
-                                    .when(!path_exists, |d| {
-                                        d.child(
-                                            div()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_full()
-                                                .text_xs()
-                                                .text_color(colors.danger)
-                                                .child("路径不可访问"),
-                                        )
+                                        d.child(badge_chip("书签栏", colors.accent, colors))
                                     }),
                             )
                             .child(
@@ -255,112 +281,30 @@ impl WorkspaceView {
                             .items_center()
                             .gap_1()
                             .text_xs()
-                            .child(
-                                div()
-                                    .id(("bm-newtab", bm_id))
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_full()
-                                    .bg(colors.control_bg)
-                                    .border_1()
-                                    .border_color(colors.glass_border)
-                                    .hover(|s| s.bg(colors.control_hover_bg))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.open_bookmark_path(bm_path_newtab.clone(), true, cx);
-                                        }),
-                                    )
-                                    .child("新标签"),
-                            )
-                            .child(
-                                div()
-                                    .id(("bm-up", bm_id))
-                                    .w(px(24.0))
-                                    .h(px(24.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_full()
-                                    .bg(colors.control_bg)
-                                    .border_1()
-                                    .border_color(colors.glass_border)
-                                    .hover(|s| s.bg(colors.control_hover_bg))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.move_bookmark(bm_id, -1, cx);
-                                        }),
-                                    )
-                                    .child("↑"),
-                            )
-                            .child(
-                                div()
-                                    .id(("bm-down", bm_id))
-                                    .w(px(24.0))
-                                    .h(px(24.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_full()
-                                    .bg(colors.control_bg)
-                                    .border_1()
-                                    .border_color(colors.glass_border)
-                                    .hover(|s| s.bg(colors.control_hover_bg))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.move_bookmark(bm_id, 1, cx);
-                                        }),
-                                    )
-                                    .child("↓"),
-                            )
-                            .child(
-                                div()
-                                    .id(("bm-edit", bm_id))
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_full()
-                                    .bg(colors.control_bg)
-                                    .border_1()
-                                    .border_color(colors.glass_border)
-                                    .hover(|s| s.bg(colors.control_hover_bg))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.begin_edit_bookmark(
-                                                bm_for_edit.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        }),
-                                    )
-                                    .child("编辑"),
-                            )
-                            .child(
-                                div()
-                                    .id(("bm-del", bm_id))
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_full()
-                                    .bg(colors.control_bg)
-                                    .border_1()
-                                    .border_color(colors.glass_border)
-                                    .text_color(colors.danger)
-                                    .hover(|s| s.bg(colors.control_hover_bg))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.delete_bookmark(bm_id, cx);
-                                        }),
-                                    )
-                                    .child("删除"),
-                            ),
+                            .child(pill_btn(("bm-newtab", bm_id), "新标签", colors, false).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.open_bookmark_path(bm_path_newtab.clone(), true, window, cx);
+                                }),
+                            ))
+                            .child(circle_btn(("bm-up", bm_id), "↑", colors).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| this.move_bookmark(bm_id, -1, cx)),
+                            ))
+                            .child(circle_btn(("bm-down", bm_id), "↓", colors).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| this.move_bookmark(bm_id, 1, cx)),
+                            ))
+                            .child(pill_btn(("bm-edit", bm_id), "编辑", colors, false).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.begin_edit_bookmark(bm_for_edit.clone(), window, cx);
+                                }),
+                            ))
+                            .child(pill_btn(("bm-del", bm_id), "删除", colors, true).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| this.delete_bookmark(bm_id, cx)),
+                            )),
                     )
                     .into_any_element()
             })
@@ -375,7 +319,6 @@ impl WorkspaceView {
             .p_4()
             .overflow_y_scroll()
             .child(
-                // 顶部标题与文件操作
                 div()
                     .flex()
                     .items_center()
@@ -398,20 +341,11 @@ impl WorkspaceView {
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .child("收藏夹书签管理"),
                                     )
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_full()
-                                            .bg(colors.control_bg)
-                                            .border_1()
-                                            .border_color(colors.glass_border)
-                                            .text_xs()
-                                            .text_color(colors.text_muted)
-                                            .child(format!(
-                                                "共 {total_count} 项 · 书签栏显示 {bar_count} 项"
-                                            )),
-                                    ),
+                                    .child(badge_chip(
+                                        format!("共 {total_count} 项 · 书签栏显示 {bar_count} 项"),
+                                        colors.text_muted,
+                                        colors,
+                                    )),
                             )
                             .child(
                                 div()
@@ -427,50 +361,31 @@ impl WorkspaceView {
                             .gap_2()
                             .text_xs()
                             .child(
-                                div()
-                                    .id("bm-open-dir-btn")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_full()
-                                    .bg(colors.control_bg)
-                                    .border_1()
-                                    .border_color(colors.glass_border)
-                                    .hover(|s| s.bg(colors.control_hover_bg))
-                                    .cursor_pointer()
+                                pill_btn("bm-open-dir-btn", "定位 JSON 文件", colors, false)
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            let p = bookmarks_path();
-                                            this.open_and_select_file(p, true, cx);
+                                        cx.listener(|this, _, window, cx| {
+                                            this.open_and_select_file(
+                                                bookmarks_path(),
+                                                true,
+                                                window,
+                                                cx,
+                                            );
                                         }),
-                                    )
-                                    .child("定位 JSON 文件"),
+                                    ),
                             )
                             .child(
-                                div()
-                                    .id("bm-reload-disk-btn")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_full()
-                                    .bg(colors.control_bg)
-                                    .border_1()
-                                    .border_color(colors.glass_border)
-                                    .hover(|s| s.bg(colors.control_hover_bg))
-                                    .cursor_pointer()
+                                pill_btn("bm-reload-disk-btn", "从磁盘重载", colors, false)
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
-                                            let fresh = BookmarkStore::load();
-                                            *this.services.bookmarks.write() = fresh;
-                                            this.show_toast("已从磁盘重新加载 bookmarks.json", false, cx);
+                                            this.reload_bookmarks_from_disk(cx);
                                         }),
-                                    )
-                                    .child("从磁盘重载"),
+                                    ),
                             ),
                     ),
             )
             .child(
-                // 新建 / 编辑书签表单卡片
                 div()
                     .flex()
                     .flex_col()
@@ -494,11 +409,7 @@ impl WorkspaceView {
                                 div()
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(colors.text_primary)
-                                    .child(if editing_id.is_some() {
-                                        "编辑书签"
-                                    } else {
-                                        "新建书签"
-                                    }),
+                                    .child(if editing_id.is_some() { "编辑书签" } else { "新建书签" }),
                             )
                             .when(editing_id.is_some(), |d| {
                                 d.child(
@@ -523,45 +434,9 @@ impl WorkspaceView {
                             .items_center()
                             .gap_2()
                             .text_xs()
-                            .child(
-                                div()
-                                    .w(px(152.0))
-                                    .h(px(30.0))
-                                    .px_2p5()
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(8.0))
-                                    .bg(colors.control_bg)
-                                    .border_1()
-                                    .border_color(colors.glass_border)
-                                    .child(self.bm_title_input.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .h(px(30.0))
-                                    .px_2p5()
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(8.0))
-                                    .bg(colors.control_bg)
-                                    .border_1()
-                                    .border_color(colors.glass_border)
-                                    .child(self.bm_path_input.clone()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(136.0))
-                                    .h(px(30.0))
-                                    .px_2p5()
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(8.0))
-                                    .bg(colors.control_bg)
-                                    .border_1()
-                                    .border_color(colors.glass_border)
-                                    .child(self.bm_group_input.clone()),
-                            )
+                            .child(input_box(self.bm_title_input.clone(), Some(px(152.0)), colors))
+                            .child(input_box(self.bm_path_input.clone(), None, colors))
+                            .child(input_box(self.bm_group_input.clone(), Some(px(136.0)), colors))
                             .child(
                                 div()
                                     .id("bm-form-bar-check")
@@ -569,7 +444,6 @@ impl WorkspaceView {
                                     .px_2p5()
                                     .flex()
                                     .items_center()
-                                    .gap_1()
                                     .rounded(px(8.0))
                                     .border_1()
                                     .when(show_in_bar, |d| {
@@ -606,16 +480,11 @@ impl WorkspaceView {
                                             this.submit_bookmark_form(window, cx);
                                         }),
                                     )
-                                    .child(if editing_id.is_some() {
-                                        "保存修改"
-                                    } else {
-                                        "添加书签"
-                                    }),
+                                    .child(if editing_id.is_some() { "保存修改" } else { "添加书签" }),
                             ),
                     ),
             )
             .child(
-                // 分组筛选 + 关键词搜索栏
                 div()
                     .flex()
                     .items_center()
@@ -641,7 +510,13 @@ impl WorkspaceView {
                                 11.0,
                                 "?",
                             ))
-                            .child(div().flex_1().h_full().overflow_hidden().child(self.bm_filter_input.clone())),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h_full()
+                                    .overflow_hidden()
+                                    .child(self.bm_filter_input.clone()),
+                            ),
                     ),
             )
             .child(if rows.is_empty() {
@@ -686,7 +561,6 @@ impl WorkspaceView {
                 let is_editing = editing_tab_id == Some(id);
                 let title = tab.title();
                 let addr = tab.address_display();
-                let path_ok = !is_dir || tab.current_dir().exists();
                 let current_addr_for_edit = addr.clone();
 
                 div()
@@ -726,9 +600,7 @@ impl WorkspaceView {
                             .hover(|s| s.bg(colors.control_hover_bg))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.toggle_pin_tab(id, cx);
-                                }),
+                                cx.listener(move |this, _, _, cx| this.toggle_pin_tab(id, cx)),
                             )
                             .child(self.render_sf_icon(
                                 if is_pinned { "pin.fill" } else { "pin" },
@@ -749,17 +621,9 @@ impl WorkspaceView {
                             .gap_2()
                             .text_xs()
                             .child(
-                                div()
-                                    .flex_1()
-                                    .h(px(28.0))
-                                    .px_2p5()
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(8.0))
+                                input_box(self.session_edit_input.clone(), None, colors)
                                     .bg(colors.surface_bg)
-                                    .border_1()
-                                    .border_color(colors.accent)
-                                    .child(self.session_edit_input.clone()),
+                                    .border_color(colors.accent),
                             )
                             .child(
                                 div()
@@ -779,15 +643,7 @@ impl WorkspaceView {
                                     .child("保存"),
                             )
                             .child(
-                                div()
-                                    .id(("ses-edit-cancel", id))
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_full()
-                                    .bg(colors.control_bg)
-                                    .border_1()
-                                    .border_color(colors.glass_border)
-                                    .cursor_pointer()
+                                pill_btn(("ses-edit-cancel", id), "取消", colors, false)
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, window, cx| {
@@ -795,8 +651,7 @@ impl WorkspaceView {
                                             window.focus(&this.focus_handle, cx);
                                             cx.notify();
                                         }),
-                                    )
-                                    .child("取消"),
+                                    ),
                             )
                             .into_any_element()
                     } else {
@@ -819,39 +674,10 @@ impl WorkspaceView {
                                             .child(title),
                                     )
                                     .when(is_pinned, |d| {
-                                        d.child(
-                                            div()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_full()
-                                                .bg(colors.control_bg)
-                                                .text_xs()
-                                                .text_color(colors.accent)
-                                                .child("已固定"),
-                                        )
+                                        d.child(badge_chip("已固定", colors.accent, colors))
                                     })
                                     .when(is_active, |d| {
-                                        d.child(
-                                            div()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_full()
-                                                .bg(colors.control_bg)
-                                                .text_xs()
-                                                .text_color(colors.text_muted)
-                                                .child("当前页"),
-                                        )
-                                    })
-                                    .when(!path_ok, |d| {
-                                        d.child(
-                                            div()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_full()
-                                                .text_xs()
-                                                .text_color(colors.danger)
-                                                .child("路径不可访问"),
-                                        )
+                                        d.child(badge_chip("当前页", colors.text_muted, colors))
                                     }),
                             )
                             .child(
@@ -873,36 +699,17 @@ impl WorkspaceView {
                                 .gap_1()
                                 .text_xs()
                                 .child(
-                                    div()
-                                        .id(("ses-goto", id))
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_full()
-                                        .bg(colors.control_bg)
-                                        .border_1()
-                                        .border_color(colors.glass_border)
-                                        .hover(|s| s.bg(colors.control_hover_bg))
-                                        .cursor_pointer()
+                                    pill_btn(("ses-goto", id), "前往", colors, false)
                                         .on_mouse_down(
                                             MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.switch_to_tab(id, cx);
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.switch_to_tab(id, window, cx);
                                             }),
-                                        )
-                                        .child("前往"),
+                                        ),
                                 )
                                 .when(is_dir, |row| {
                                     row.child(
-                                        div()
-                                            .id(("ses-edit", id))
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_full()
-                                            .bg(colors.control_bg)
-                                            .border_1()
-                                            .border_color(colors.glass_border)
-                                            .hover(|s| s.bg(colors.control_hover_bg))
-                                            .cursor_pointer()
+                                        pill_btn(("ses-edit", id), "改路径", colors, false)
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, window, cx| {
@@ -913,60 +720,27 @@ impl WorkspaceView {
                                                         cx,
                                                     );
                                                 }),
-                                            )
-                                            .child("改路径"),
+                                            ),
                                     )
                                 })
-                                .child(
-                                    div()
-                                        .id(("ses-up", id))
-                                        .w(px(24.0))
-                                        .h(px(24.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded_full()
-                                        .bg(colors.control_bg)
-                                        .border_1()
-                                        .border_color(colors.glass_border)
-                                        .hover(|s| s.bg(colors.control_hover_bg))
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                if this.tab_bar.move_tab_by_offset(id, -1) {
-                                                    this.save_session();
-                                                    cx.notify();
-                                                }
-                                            }),
-                                        )
-                                        .child("↑"),
-                                )
-                                .child(
-                                    div()
-                                        .id(("ses-down", id))
-                                        .w(px(24.0))
-                                        .h(px(24.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded_full()
-                                        .bg(colors.control_bg)
-                                        .border_1()
-                                        .border_color(colors.glass_border)
-                                        .hover(|s| s.bg(colors.control_hover_bg))
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                if this.tab_bar.move_tab_by_offset(id, 1) {
-                                                    this.save_session();
-                                                    cx.notify();
-                                                }
-                                            }),
-                                        )
-                                        .child("↓"),
-                                )
+                                .child(circle_btn(("ses-up", id), "↑", colors).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if this.tab_bar.move_tab_by_offset(id, -1) {
+                                            this.save_session_or_toast(cx);
+                                            cx.notify();
+                                        }
+                                    }),
+                                ))
+                                .child(circle_btn(("ses-down", id), "↓", colors).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if this.tab_bar.move_tab_by_offset(id, 1) {
+                                            this.save_session_or_toast(cx);
+                                            cx.notify();
+                                        }
+                                    }),
+                                ))
                                 .child(
                                     div()
                                         .id(("ses-del", id))
@@ -986,8 +760,8 @@ impl WorkspaceView {
                                         })
                                         .on_mouse_down(
                                             MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.remove_session_tab(id, cx);
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.remove_session_tab(id, window, cx);
                                             }),
                                         )
                                         .child(if is_pinned { "已固定" } else { "删除" }),
@@ -1034,20 +808,13 @@ impl WorkspaceView {
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .child("已打开文件夹会话记录"),
                                     )
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_full()
-                                            .bg(colors.control_bg)
-                                            .border_1()
-                                            .border_color(colors.glass_border)
-                                            .text_xs()
-                                            .text_color(colors.text_muted)
-                                            .child(format!(
-                                                "{total_tabs} 个标签 · {pinned_tabs} 个固定 · 防断电 fsync + .bak"
-                                            )),
-                                    ),
+                                    .child(badge_chip(
+                                        format!(
+                                            "{total_tabs} 个标签 · {pinned_tabs} 个固定 · 防断电 fsync + .bak"
+                                        ),
+                                        colors.text_muted,
+                                        colors,
+                                    )),
                             )
                             .child(
                                 div()
@@ -1065,47 +832,31 @@ impl WorkspaceView {
                             .gap_2()
                             .text_xs()
                             .child(
-                                div()
-                                    .id("ses-open-json-dir")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_full()
-                                    .bg(colors.control_bg)
-                                    .border_1()
-                                    .border_color(colors.glass_border)
-                                    .hover(|s| s.bg(colors.control_hover_bg))
-                                    .cursor_pointer()
+                                pill_btn("ses-open-json-dir", "定位 session.json", colors, false)
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.open_and_select_file(session_path(), true, cx);
+                                        cx.listener(|this, _, window, cx| {
+                                            this.open_and_select_file(
+                                                session_path(),
+                                                true,
+                                                window,
+                                                cx,
+                                            );
                                         }),
-                                    )
-                                    .child("定位 session.json"),
+                                    ),
                             )
                             .child(
-                                div()
-                                    .id("ses-reload-disk")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_full()
-                                    .bg(colors.control_bg)
-                                    .border_1()
-                                    .border_color(colors.glass_border)
-                                    .hover(|s| s.bg(colors.control_hover_bg))
-                                    .cursor_pointer()
+                                pill_btn("ses-reload-disk", "从磁盘重载 JSON", colors, false)
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.reload_session_from_disk(cx);
+                                        cx.listener(|this, _, window, cx| {
+                                            this.reload_session_from_disk(window, cx);
                                         }),
-                                    )
-                                    .child("从磁盘重载 JSON"),
+                                    ),
                             ),
                     ),
             )
             .child(
-                // 新增已打开文件夹记录表单
                 div()
                     .flex()
                     .items_center()
@@ -1116,19 +867,7 @@ impl WorkspaceView {
                     .border_1()
                     .border_color(colors.glass_border)
                     .text_xs()
-                    .child(
-                        div()
-                            .flex_1()
-                            .h(px(30.0))
-                            .px_2p5()
-                            .flex()
-                            .items_center()
-                            .rounded(px(8.0))
-                            .bg(colors.control_bg)
-                            .border_1()
-                            .border_color(colors.glass_border)
-                            .child(self.session_add_input.clone()),
-                    )
+                    .child(input_box(self.session_add_input.clone(), None, colors))
                     .child(
                         div()
                             .id("ses-add-pin-toggle")
@@ -1136,7 +875,6 @@ impl WorkspaceView {
                             .px_2p5()
                             .flex()
                             .items_center()
-                            .gap_1()
                             .rounded(px(8.0))
                             .border_1()
                             .when(add_pinned, |d| {
@@ -1186,25 +924,29 @@ impl WorkspaceView {
         &mut self,
         path: PathBuf,
         in_new_tab: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if is_browsable_dir(&path) {
             self.navigate_to(path, in_new_tab, cx);
+            window.focus(&self.focus_handle, cx);
         } else if path.exists() {
-            self.open_and_select_file(path, in_new_tab, cx);
+            self.open_and_select_file(path, in_new_tab, window, cx);
         } else {
             self.show_toast(format!("书签路径不存在: {}", path.display()), true, cx);
         }
     }
 
     pub(crate) fn toggle_bookmark_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let added = {
+        let (added, save_res) = {
             let mut store = self.services.bookmarks.write();
             let added = store.toggle_path(path.clone());
-            let _ = store.save();
-            added
+            let res = store.save();
+            (added, res)
         };
-        if added {
+        if let Err(err) = save_res {
+            self.show_toast(format!("保存 bookmarks.json 失败: {err}"), true, cx);
+        } else if added {
             self.show_toast(format!("已加入收藏夹: {}", path.display()), false, cx);
         } else {
             self.show_toast(format!("已从收藏夹移除: {}", path.display()), false, cx);
@@ -1212,24 +954,27 @@ impl WorkspaceView {
     }
 
     pub(crate) fn toggle_bookmark_in_bar(&mut self, id: u64, cx: &mut Context<Self>) {
-        let changed = {
+        let save_res = {
             let mut store = self.services.bookmarks.write();
             if let Some(item) = store.items.iter_mut().find(|b| b.id == id) {
                 item.show_in_bar = !item.show_in_bar;
-                let _ = store.save();
-                true
+                Some(store.save())
             } else {
-                false
+                None
             }
         };
-        if changed {
-            cx.notify();
+        match save_res {
+            Some(Ok(())) => cx.notify(),
+            Some(Err(err)) => {
+                self.show_toast(format!("保存 bookmarks.json 失败: {err}"), true, cx);
+            }
+            None => {}
         }
     }
 
     pub(crate) fn begin_edit_bookmark(
         &mut self,
-        bm: crate::config::BookmarkEntry,
+        bm: BookmarkEntry,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1254,14 +999,23 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn sync_selected_bookmark_group(&mut self) {
+        if let Some(sel) = &self.bm_selected_group {
+            let exists = self.services.bookmarks.read().groups().contains(sel);
+            if !exists {
+                self.bm_selected_group = None;
+            }
+        }
+    }
+
     pub(crate) fn submit_bookmark_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let title = self.bm_title_input.read(cx).value().trim().to_string();
         let raw_path = self.bm_path_input.read(cx).value().trim().to_string();
         let group = self.bm_group_input.read(cx).value().trim().to_string();
         let path = parse_user_path(&raw_path);
 
-        if raw_path.is_empty() || path.as_os_str().is_empty() {
-            self.show_toast("请填写书签目标路径", true, cx);
+        if raw_path.is_empty() || !path.is_absolute() {
+            self.show_toast("请输入以 / 或 ~ 开头的绝对路径", true, cx);
             return;
         }
         if !path.exists() {
@@ -1270,7 +1024,7 @@ impl WorkspaceView {
         }
 
         let show_in_bar = self.bm_show_in_bar;
-        let msg = {
+        let (msg, save_res) = {
             let mut store = self.services.bookmarks.write();
             let msg = if let Some(edit_id) = self.bm_editing_id {
                 store.update(edit_id, title, path, group, show_in_bar);
@@ -1279,48 +1033,74 @@ impl WorkspaceView {
                 store.add(title, path, group, show_in_bar);
                 "已添加书签并保存"
             };
-            let _ = store.save();
-            msg
+            (msg, store.save())
         };
+        self.sync_selected_bookmark_group();
         self.cancel_edit_bookmark(window, cx);
-        self.show_toast(msg, false, cx);
+        match save_res {
+            Ok(()) => self.show_toast(msg, false, cx),
+            Err(err) => self.show_toast(format!("保存 bookmarks.json 失败: {err}"), true, cx),
+        }
     }
 
     pub(crate) fn delete_bookmark(&mut self, id: u64, cx: &mut Context<Self>) {
-        let removed = {
+        let (removed, save_res) = {
             let mut store = self.services.bookmarks.write();
             let ok = store.remove(id);
-            if ok {
-                let _ = store.save();
-            }
-            ok
+            let res = if ok { store.save() } else { Ok(()) };
+            (ok, res)
         };
         if self.bm_editing_id == Some(id) {
             self.bm_editing_id = None;
         }
+        self.sync_selected_bookmark_group();
         if removed {
-            self.show_toast("已删除书签", false, cx);
+            match save_res {
+                Ok(()) => self.show_toast("已删除书签", false, cx),
+                Err(err) => self.show_toast(format!("保存 bookmarks.json 失败: {err}"), true, cx),
+            }
         }
     }
 
     pub(crate) fn move_bookmark(&mut self, id: u64, delta: isize, cx: &mut Context<Self>) {
-        let moved = {
+        let save_res = {
             let mut store = self.services.bookmarks.write();
-            let ok = store.move_by_offset(id, delta);
-            if ok {
-                let _ = store.save();
+            if store.move_by_offset(id, delta) {
+                Some(store.save())
+            } else {
+                None
             }
-            ok
         };
-        if moved {
-            cx.notify();
+        match save_res {
+            Some(Ok(())) => cx.notify(),
+            Some(Err(err)) => {
+                self.show_toast(format!("保存 bookmarks.json 失败: {err}"), true, cx);
+            }
+            None => {}
+        }
+    }
+
+    pub(crate) fn reload_bookmarks_from_disk(&mut self, cx: &mut Context<Self>) {
+        match BookmarkStore::load_strict() {
+            Ok(fresh) => {
+                *self.services.bookmarks.write() = fresh;
+                self.sync_selected_bookmark_group();
+                self.show_toast("已从磁盘重新加载 bookmarks.json", false, cx);
+            }
+            Err(err) => {
+                self.show_toast(format!("解析 bookmarks.json 失败（未覆盖磁盘）: {err}"), true, cx);
+            }
         }
     }
 
     pub(crate) fn submit_add_session_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.session_add_input.read(cx).value().trim().to_string();
         let path = parse_user_path(&raw);
-        if raw.is_empty() || !is_browsable_dir(&path) {
+        if raw.is_empty() || !path.is_absolute() {
+            self.show_toast("请输入以 / 或 ~ 开头的绝对路径", true, cx);
+            return;
+        }
+        if !is_browsable_dir(&path) {
             self.show_toast(format!("文件夹不存在: {}", path.display()), true, cx);
             return;
         }
@@ -1331,9 +1111,11 @@ impl WorkspaceView {
         }
         self.session_add_input.update(cx, |i, cx| i.set_value("", cx));
         self.sync_watched_dirs();
-        self.save_session();
         window.focus(&self.focus_handle, cx);
-        self.show_toast("已新增会话文件夹记录并落盘 session.json", false, cx);
+        match self.save_session() {
+            Ok(()) => self.show_toast("已新增会话文件夹记录并落盘 session.json", false, cx),
+            Err(err) => self.show_toast(format!("写入 session.json 失败: {err}"), true, cx),
+        }
     }
 
     pub(crate) fn begin_edit_session_tab(
@@ -1359,7 +1141,11 @@ impl WorkspaceView {
         };
         let raw = self.session_edit_input.read(cx).value().trim().to_string();
         let path = parse_user_path(&raw);
-        if raw.is_empty() || !is_browsable_dir(&path) {
+        if raw.is_empty() || !path.is_absolute() {
+            self.show_toast("请输入以 / 或 ~ 开头的绝对路径", true, cx);
+            return;
+        }
+        if !is_browsable_dir(&path) {
             self.show_toast(format!("目录不存在: {}", path.display()), true, cx);
             return;
         }
@@ -1369,58 +1155,72 @@ impl WorkspaceView {
                 self.reload_active_tab(cx);
             }
             self.sync_watched_dirs();
-            self.save_session();
             window.focus(&self.focus_handle, cx);
-            self.show_toast("已更新会话路径并同步 session.json", false, cx);
+            match self.save_session() {
+                Ok(()) => self.show_toast("已更新会话路径并同步 session.json", false, cx),
+                Err(err) => self.show_toast(format!("写入 session.json 失败: {err}"), true, cx),
+            }
         }
     }
 
-    pub(crate) fn remove_session_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tab_bar.tabs.iter().find(|t| t.id == id)
-            && tab.pinned
-        {
-            self.show_toast("固定标签页受保护，请先点击图钉取消固定后再删除", false, cx);
-            return;
-        }
-        let prev_active = self.tab_bar.active_id;
-        if self.tab_bar.close_tab(id, false) {
-            if self.session_editing_tab_id == Some(id) {
-                self.session_editing_tab_id = None;
-            }
-            if self.tab_bar.active_id != prev_active {
-                self.reload_active_tab(cx);
-            } else {
-                cx.notify();
-            }
-            self.sync_watched_dirs();
-            self.save_session();
+    pub(crate) fn remove_session_tab(
+        &mut self,
+        id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.close_tab_by_id(id, true, window, cx) {
             self.show_toast("已删除会话记录并更新 session.json", false, cx);
-        } else {
-            self.show_toast("至少保留一个标签页", false, cx);
         }
     }
 
-    pub(crate) fn reload_session_from_disk(&mut self, cx: &mut Context<Self>) {
-        let disk = SessionState::load();
-        let restored = disk
-            .windows
-            .into_iter()
-            .next()
-            .and_then(|w| {
-                let idx = w.active_index;
-                crate::model::TabBarModel::from_restored(w.into_tab_states(), idx)
-            });
-        match restored {
+    pub(crate) fn reload_session_from_disk(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let disk = match SessionState::load_strict() {
+            Ok(s) => s,
+            Err(err) => {
+                self.show_toast(format!("解析 session.json 失败（未覆盖磁盘）: {err}"), true, cx);
+                return;
+            }
+        };
+
+        // 按本窗口在已排序会话表中的序号定位对应窗口，避免多窗口互相覆写
+        let win_idx = self.session_window_index();
+        let Some(win_session) = disk.windows.get(win_idx).cloned() else {
+            self.show_toast(
+                format!(
+                    "session.json 中不存在第 {} 个窗口记录（共 {} 个窗口）",
+                    win_idx + 1,
+                    disk.windows.len()
+                ),
+                true,
+                cx,
+            );
+            return;
+        };
+
+        let active_idx = win_session.active_index;
+        match crate::model::TabBarModel::from_restored(win_session.into_tab_states(), active_idx) {
             Some(new_bar) => {
                 self.tab_bar = new_bar;
                 self.session_editing_tab_id = None;
                 self.reload_active_tab(cx);
                 self.sync_watched_dirs();
-                self.save_session();
-                self.show_toast("已从磁盘 session.json 热重载标签页", false, cx);
+                // 仅更新内存会话映射，绝不立刻回写覆盖用户刚手工编辑的磁盘文件
+                let snapshot =
+                    WindowSession::from_tabs(&self.tab_bar.tabs, self.tab_bar.active_index());
+                self.services
+                    .window_sessions
+                    .write()
+                    .insert(self.window_id, snapshot);
+                window.focus(&self.focus_handle, cx);
+                self.show_toast("已从磁盘 session.json 热重载当前窗口标签页", false, cx);
             }
             None => {
-                self.show_toast("session.json 中没有可恢复的有效标签记录", true, cx);
+                self.show_toast("session.json 中当前窗口没有有效的绝对路径标签记录", true, cx);
             }
         }
     }
@@ -1430,6 +1230,7 @@ impl WorkspaceView {
         &mut self,
         file_path: PathBuf,
         in_new_tab: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(parent) = file_path.parent().map(PathBuf::from) else {
@@ -1442,10 +1243,12 @@ impl WorkspaceView {
         if in_new_tab {
             let vm = self.tab_bar.active().view_mode;
             self.tab_bar.open_directory_tab(parent, vm, true);
-        } else if matches!(&self.tab_bar.active().kind, TabKind::Directory(cur) if *cur == parent) {
-            // 已在父目录中，直接定位选中
+        } else if self.search_results.is_none()
+            && matches!(&self.tab_bar.active().kind, TabKind::Directory(cur) if *cur == parent)
+        {
             self.apply_pending_select();
             self.sync_address_bar(cx);
+            window.focus(&self.focus_handle, cx);
             cx.notify();
             return;
         } else {
@@ -1453,6 +1256,7 @@ impl WorkspaceView {
         }
         self.reload_active_tab(cx);
         self.sync_watched_dirs();
-        self.save_session();
+        self.save_session_or_toast(cx);
+        window.focus(&self.focus_handle, cx);
     }
 }

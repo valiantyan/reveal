@@ -112,7 +112,7 @@ impl DirLoadError {
 }
 
 pub struct WorkspaceView {
-    window_id: u64,
+    pub(crate) window_id: u64,
     pub(crate) services: AppServices,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) tab_bar: TabBarModel,
@@ -132,7 +132,7 @@ pub struct WorkspaceView {
     // 搜索状态
     search_input: Entity<TextInput>,
     search_scope: SearchScope,
-    search_results: Option<SearchResultSet>,
+    pub(crate) search_results: Option<SearchResultSet>,
     search_generation: u64,
     search_cancel: Arc<AtomicBool>,
 
@@ -188,7 +188,7 @@ impl Drop for WorkspaceView {
         let mut sessions = self.services.window_sessions.write();
         sessions.remove(&self.window_id);
         if !sessions.is_empty() {
-            persist_all_sessions(&sessions);
+            let _ = persist_all_sessions(&sessions);
         }
     }
 }
@@ -204,18 +204,18 @@ pub(crate) fn is_browsable_dir(path: &Path) -> bool {
     path.is_dir() && path.extension().and_then(|e| e.to_str()) != Some("app")
 }
 
-fn persist_all_sessions(map: &HashMap<u64, WindowSession>) {
+fn persist_all_sessions(map: &HashMap<u64, WindowSession>) -> anyhow::Result<()> {
     let mut keys: Vec<u64> = map.keys().copied().collect();
     keys.sort_unstable();
     let windows = keys
         .into_iter()
         .filter_map(|k| map.get(&k).cloned())
         .collect();
-    let _ = SessionState {
+    SessionState {
         windows,
         ..Default::default()
     }
-    .save();
+    .save()
 }
 
 impl WorkspaceView {
@@ -277,7 +277,12 @@ impl WorkspaceView {
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Changed(text) => this.trigger_search(text.clone(), cx),
-                InputEvent::Submit(_) => window.focus(&this.focus_handle, cx),
+                InputEvent::Submit(_) => {
+                    if this.tab_bar.active().is_search_tab() {
+                        this.save_session_or_toast(cx);
+                    }
+                    window.focus(&this.focus_handle, cx);
+                }
                 InputEvent::SubmitCmd(_) => this.pin_current_search_as_tab(window, cx),
                 InputEvent::Escape => this.clear_live_search(window, cx),
             },
@@ -499,7 +504,7 @@ impl WorkspaceView {
 
         view.reload_active_tab(cx);
         view.sync_watched_dirs();
-        view.save_session();
+        let _ = view.save_session();
         view.start_background_pump(cx);
         view
     }
@@ -668,11 +673,66 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub(crate) fn save_session(&self) {
+    pub(crate) fn session_window_index(&self) -> usize {
+        let map = self.services.window_sessions.read();
+        let mut keys: Vec<u64> = map.keys().copied().collect();
+        keys.sort_unstable();
+        keys.iter()
+            .position(|&k| k == self.window_id)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn save_session(&self) -> anyhow::Result<()> {
         let win = WindowSession::from_tabs(&self.tab_bar.tabs, self.tab_bar.active_index());
         let mut map = self.services.window_sessions.write();
         map.insert(self.window_id, win);
-        persist_all_sessions(&map);
+        persist_all_sessions(&map)
+    }
+
+    pub(crate) fn save_session_or_toast(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = self.save_session() {
+            self.show_toast(format!("写入 session.json 失败: {err}"), true, cx);
+        }
+    }
+
+    /// 统一的关闭标签入口（⌘W / 中键 / × 按钮 / 会话管理页删除共用，避免状态清理漂移）
+    pub(crate) fn close_tab_by_id(
+        &mut self,
+        id: TabId,
+        notify_when_last: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self
+            .tab_bar
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .is_some_and(|t| t.pinned)
+        {
+            self.show_toast("固定标签页受保护，点击图钉或右键取消固定后可关闭", false, cx);
+            return false;
+        }
+        let prev_active = self.tab_bar.active_id;
+        if self.tab_bar.close_tab(id, false) {
+            if self.session_editing_tab_id == Some(id) {
+                self.session_editing_tab_id = None;
+            }
+            if self.tab_bar.active_id != prev_active {
+                self.reload_active_tab(cx);
+            } else {
+                cx.notify();
+            }
+            self.sync_watched_dirs();
+            self.save_session_or_toast(cx);
+            window.focus(&self.focus_handle, cx);
+            true
+        } else {
+            if notify_when_last {
+                self.show_toast("至少保留一个标签页", false, cx);
+            }
+            false
+        }
     }
 
     pub(crate) fn sync_watched_dirs(&self) {
@@ -871,13 +931,19 @@ impl WorkspaceView {
         }
         self.reload_active_tab(cx);
         self.sync_watched_dirs();
-        self.save_session();
+        self.save_session_or_toast(cx);
     }
 
-    pub(crate) fn switch_to_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
+    pub(crate) fn switch_to_tab(
+        &mut self,
+        id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.tab_bar.activate(id);
         self.reload_active_tab(cx);
-        self.save_session();
+        self.save_session_or_toast(cx);
+        window.focus(&self.focus_handle, cx);
     }
 
     pub(crate) fn toggle_pin_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
@@ -888,7 +954,10 @@ impl WorkspaceView {
             .find(|t| t.id == id)
             .is_some_and(|t| t.pinned);
         self.tab_bar.toggle_pin(id);
-        self.save_session();
+        if let Err(err) = self.save_session() {
+            self.show_toast(format!("写入 session.json 失败: {err}"), true, cx);
+            return;
+        }
         if was_pinned {
             self.show_toast("已取消固定标签页，可正常关闭", false, cx);
         } else {
@@ -903,7 +972,7 @@ impl WorkspaceView {
         self.tab_bar.active_mut().clear_selection();
         self.reload_active_tab(cx);
         self.sync_watched_dirs();
-        self.save_session();
+        self.save_session_or_toast(cx);
     }
 
     fn trigger_search(&mut self, raw: String, cx: &mut Context<Self>) {
@@ -922,7 +991,6 @@ impl WorkspaceView {
         if let TabKind::Search(pinned) = &mut self.tab_bar.active_mut().kind {
             pinned.query = raw.clone();
             pinned.scope = scope;
-            self.save_session();
         }
         self.execute_search(raw, scope, base_dir, cx);
     }
@@ -992,7 +1060,7 @@ impl WorkspaceView {
             vm,
         );
         self.reload_active_tab(cx);
-        self.save_session();
+        self.save_session_or_toast(cx);
         window.focus(&self.focus_handle, cx);
     }
 
@@ -1450,9 +1518,13 @@ impl WorkspaceView {
         }
 
         let path = parse_user_path(trimmed);
-        if trimmed.is_empty() || path.as_os_str().is_empty() {
+        if trimmed.is_empty() {
             self.sync_address_bar(cx);
             window.focus(&self.focus_handle, cx);
+            return;
+        }
+        if !path.is_absolute() {
+            self.show_toast("请输入以 / 或 ~ 开头的绝对路径", true, cx);
             return;
         }
 
@@ -1461,8 +1533,7 @@ impl WorkspaceView {
             window.focus(&self.focus_handle, cx);
         } else if path.exists() {
             // 输入具体文件路径时导航至其父目录并高亮选中该文件
-            self.open_and_select_file(path, false, cx);
-            window.focus(&self.focus_handle, cx);
+            self.open_and_select_file(path, false, window, cx);
         } else {
             // 路径不存在时保留焦点与输入内容，方便用户直接修正拼写
             self.show_toast(format!("路径不存在: {}", path.display()), true, cx);
@@ -1481,7 +1552,7 @@ impl WorkspaceView {
     // ---- 动作处理函数 ----
 
     fn on_open_selected(&mut self, _: &OpenSelected, _: &mut Window, cx: &mut Context<Self>) {
-        if self.tab_bar.active().is_builtin_page() {
+        if self.tab_bar.active().is_builtin_page() && self.search_results.is_none() {
             return;
         }
         let selected = self.selected_paths();
@@ -1503,7 +1574,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.tab_bar.active().is_builtin_page() {
+        if self.tab_bar.active().is_builtin_page() && self.search_results.is_none() {
             return;
         }
         if let Some(first) = self.selected_paths().into_iter().next() {
@@ -1512,7 +1583,7 @@ impl WorkspaceView {
     }
 
     fn on_quick_look(&mut self, _: &QuickLook, _: &mut Window, _cx: &mut Context<Self>) {
-        if self.tab_bar.active().is_builtin_page() {
+        if self.tab_bar.active().is_builtin_page() && self.search_results.is_none() {
             return;
         }
         let selected = self.selected_paths();
@@ -1526,7 +1597,7 @@ impl WorkspaceView {
         if self.tab_bar.active_mut().go_up() {
             self.reload_active_tab(cx);
             self.sync_watched_dirs();
-            self.save_session();
+            self.save_session_or_toast(cx);
         }
     }
 
@@ -1534,7 +1605,7 @@ impl WorkspaceView {
         if self.tab_bar.active_mut().go_back() {
             self.reload_active_tab(cx);
             self.sync_watched_dirs();
-            self.save_session();
+            self.save_session_or_toast(cx);
         }
     }
 
@@ -1542,54 +1613,53 @@ impl WorkspaceView {
         if self.tab_bar.active_mut().go_forward() {
             self.reload_active_tab(cx);
             self.sync_watched_dirs();
-            self.save_session();
+            self.save_session_or_toast(cx);
         }
     }
 
-    fn on_new_tab(&mut self, _: &NewTab, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
         let dir = self.tab_bar.active().current_dir().clone();
         let vm = self.tab_bar.active().view_mode;
         self.tab_bar.open_directory_tab(dir, vm, true);
         self.reload_active_tab(cx);
         self.sync_watched_dirs();
-        self.save_session();
+        self.save_session_or_toast(cx);
+        window.focus(&self.focus_handle, cx);
     }
 
-    fn on_close_tab(&mut self, _: &CloseTab, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.tab_bar.active_id;
-        if self.tab_bar.close_tab(id, false) {
-            self.reload_active_tab(cx);
-            self.sync_watched_dirs();
-            self.save_session();
-        } else if self.tab_bar.active().pinned {
-            self.show_toast("固定标签页受保护，点击图钉或右键取消固定后可关闭", false, cx);
-        }
+        self.close_tab_by_id(id, false, window, cx);
     }
 
-    fn on_reopen_tab(&mut self, _: &ReopenTab, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_reopen_tab(&mut self, _: &ReopenTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab_bar.reopen_closed_tab().is_some() {
             self.reload_active_tab(cx);
             self.sync_watched_dirs();
-            self.save_session();
+            self.save_session_or_toast(cx);
+            window.focus(&self.focus_handle, cx);
         }
     }
 
-    fn on_next_tab(&mut self, _: &NextTab, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_bar.activate_next();
         self.reload_active_tab(cx);
-        self.save_session();
+        self.save_session_or_toast(cx);
+        window.focus(&self.focus_handle, cx);
     }
 
-    fn on_prev_tab(&mut self, _: &PrevTab, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_prev_tab(&mut self, _: &PrevTab, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_bar.activate_prev();
         self.reload_active_tab(cx);
-        self.save_session();
+        self.save_session_or_toast(cx);
+        window.focus(&self.focus_handle, cx);
     }
 
-    fn select_tab_slot(&mut self, slot: usize, cx: &mut Context<Self>) {
+    fn select_tab_slot(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_bar.activate_slot(slot);
         self.reload_active_tab(cx);
-        self.save_session();
+        self.save_session_or_toast(cx);
+        window.focus(&self.focus_handle, cx);
     }
 
     fn on_new_window(&mut self, _: &NewWindow, _: &mut Window, cx: &mut Context<Self>) {
@@ -1678,7 +1748,7 @@ impl WorkspaceView {
         self.tab_bar.open_or_activate_bookmarks(fallback, vm);
         self.reload_active_tab(cx);
         window.focus(&self.focus_handle, cx);
-        self.save_session();
+        self.save_session_or_toast(cx);
     }
 
     fn on_toggle_bookmark_current(
@@ -1701,7 +1771,7 @@ impl WorkspaceView {
         self.tab_bar.open_or_activate_sessions(fallback, vm);
         self.reload_active_tab(cx);
         window.focus(&self.focus_handle, cx);
-        self.save_session();
+        self.save_session_or_toast(cx);
     }
 
     fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
@@ -1735,11 +1805,14 @@ impl WorkspaceView {
             cfg.default_view = next;
             let _ = cfg.save();
         }
-        self.save_session();
+        self.save_session_or_toast(cx);
         cx.notify();
     }
 
     pub(crate) fn on_copy_files(&mut self, _: &CopyFiles, _: &mut Window, cx: &mut Context<Self>) {
+        if self.tab_bar.active().is_builtin_page() && self.search_results.is_none() {
+            return;
+        }
         let selected = self.selected_paths();
         if selected.is_empty() {
             return;
@@ -1750,6 +1823,9 @@ impl WorkspaceView {
     }
 
     pub(crate) fn on_cut_files(&mut self, _: &CutFiles, _: &mut Window, cx: &mut Context<Self>) {
+        if self.tab_bar.active().is_builtin_page() && self.search_results.is_none() {
+            return;
+        }
         let selected = self.selected_paths();
         if selected.is_empty() {
             return;
@@ -1824,6 +1900,9 @@ impl WorkspaceView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.tab_bar.active().is_builtin_page() && self.search_results.is_none() {
+            return;
+        }
         let selected = self.selected_paths();
         self.trash_paths_async(selected, cx);
     }
@@ -1834,6 +1913,9 @@ impl WorkspaceView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.tab_bar.active().is_builtin_page() && self.search_results.is_none() {
+            return;
+        }
         let selected = self.selected_paths();
         if !selected.is_empty() {
             self.confirm_perm_delete = Some(selected);
@@ -1842,6 +1924,9 @@ impl WorkspaceView {
     }
 
     fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        if self.tab_bar.active().is_builtin_page() && self.search_results.is_none() {
+            return;
+        }
         let mut all = HashSet::with_capacity(self.visible_len());
         self.for_each_visible(|e| {
             all.insert(e.path.clone());
@@ -1851,6 +1936,9 @@ impl WorkspaceView {
     }
 
     fn step_selection(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
+        if self.tab_bar.active().is_builtin_page() && self.search_results.is_none() {
+            return;
+        }
         let count = self.visible_len();
         if count == 0 {
             return;
@@ -2066,35 +2154,13 @@ impl WorkspaceView {
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
                             this.context_menu = None;
-                            this.switch_to_tab(id, cx);
-                            window.focus(&this.focus_handle, cx);
+                            this.switch_to_tab(id, window, cx);
                         }),
                     )
                     .on_mouse_down(
                         MouseButton::Middle,
-                        cx.listener(move |this, _, _, cx| {
-                            let prev_active = this.tab_bar.active_id;
-                            if this.tab_bar.close_tab(id, false) {
-                                if this.tab_bar.active_id != prev_active {
-                                    this.reload_active_tab(cx);
-                                } else {
-                                    cx.notify();
-                                }
-                                this.sync_watched_dirs();
-                                this.save_session();
-                            } else if this
-                                .tab_bar
-                                .tabs
-                                .iter()
-                                .find(|t| t.id == id)
-                                .is_some_and(|t| t.pinned)
-                            {
-                                this.show_toast(
-                                    "固定标签页受保护，点击图钉取消固定后可关闭",
-                                    false,
-                                    cx,
-                                );
-                            }
+                        cx.listener(move |this, _, window, cx| {
+                            this.close_tab_by_id(id, false, window, cx);
                         }),
                     )
                     .on_mouse_down(
@@ -2118,7 +2184,7 @@ impl WorkspaceView {
                     })
                     .on_drop(cx.listener(move |this, drag: &DraggedTab, _, cx| {
                         this.tab_bar.move_tab(drag.tab_id, id);
-                        this.save_session();
+                        this.save_session_or_toast(cx);
                         cx.notify();
                     }))
                     .when(tab.is_directory_tab(), |d| {
@@ -2195,18 +2261,9 @@ impl WorkspaceView {
                                 })
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
+                                    cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
-                                        let prev_active = this.tab_bar.active_id;
-                                        if this.tab_bar.close_tab(id, false) {
-                                            if this.tab_bar.active_id != prev_active {
-                                                this.reload_active_tab(cx);
-                                            } else {
-                                                cx.notify();
-                                            }
-                                            this.sync_watched_dirs();
-                                            this.save_session();
-                                        }
+                                        this.close_tab_by_id(id, false, window, cx);
                                     }),
                                 )
                                 .child(self.render_sf_icon(
@@ -2556,7 +2613,7 @@ impl WorkspaceView {
                                         &mut this.tab_bar.active_mut().kind
                                     {
                                         pinned.scope = this.search_scope;
-                                        this.save_session();
+                                        this.save_session_or_toast(cx);
                                     }
                                     let q = this.search_input.read(cx).value().to_string();
                                     if !q.trim().is_empty() {
@@ -2891,14 +2948,19 @@ impl WorkspaceView {
                     })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                            this.open_bookmark_path(path_left.clone(), ev.modifiers.platform, cx);
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            this.open_bookmark_path(
+                                path_left.clone(),
+                                ev.modifiers.platform,
+                                window,
+                                cx,
+                            );
                         }),
                     )
                     .on_mouse_down(
                         MouseButton::Middle,
-                        cx.listener(move |this, _, _, cx| {
-                            this.open_bookmark_path(path_mid.clone(), true, cx);
+                        cx.listener(move |this, _, window, cx| {
+                            this.open_bookmark_path(path_mid.clone(), true, window, cx);
                         }),
                     )
                     .child(self.render_sf_icon("star.fill", 0xf59e0b, 10.5, "★"))
@@ -3897,6 +3959,12 @@ impl WorkspaceView {
                         colors.accent
                     })
                     .child(msg.clone())
+            } else if self.search_results.is_some() {
+                div().child(if sel > 0 {
+                    format!("搜索结果 · 共 {total} 项 · 已选 {sel} 项")
+                } else {
+                    format!("搜索结果 · 共 {total} 项")
+                })
             } else if self.tab_bar.active().is_bookmarks_tab() {
                 div().child(format!(
                     "收藏夹 · 共 {} 条书签",
@@ -3921,10 +3989,25 @@ impl WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 右键菜单、冲突确认或永久删除弹窗打开时收回焦点，防止隐藏在背后的 TextInput 抢占 Esc 或打字
+        // 右键菜单、弹窗打开，或已卸载的内置页输入框仍持焦时，统一收回焦点防止快捷键失效
+        let stale_bm_focus = !self.tab_bar.active().is_bookmarks_tab()
+            && [
+                &self.bm_filter_input,
+                &self.bm_title_input,
+                &self.bm_path_input,
+                &self.bm_group_input,
+            ]
+            .iter()
+            .any(|i| i.read(cx).focus_handle(cx).is_focused(window));
+        let stale_ses_focus = !self.tab_bar.active().is_sessions_tab()
+            && [&self.session_add_input, &self.session_edit_input]
+                .iter()
+                .any(|i| i.read(cx).focus_handle(cx).is_focused(window));
         if (self.context_menu.is_some()
             || !self.conflict_queue.is_empty()
-            || self.confirm_perm_delete.is_some())
+            || self.confirm_perm_delete.is_some()
+            || stale_bm_focus
+            || stale_ses_focus)
             && !self.focus_handle.is_focused(window)
         {
             window.focus(&self.focus_handle, cx);
@@ -4012,7 +4095,12 @@ impl Render for WorkspaceView {
                 )
         });
 
-        let main_content = if self.tab_bar.active().is_bookmarks_tab() {
+        let main_content = if self.search_results.is_some() {
+            match view_mode {
+                ViewMode::List => self.render_list_view(colors, cx),
+                ViewMode::Grid => self.render_grid_view(colors, window, cx),
+            }
+        } else if self.tab_bar.active().is_bookmarks_tab() {
             self.render_bookmarks_page(colors, cx)
         } else if self.tab_bar.active().is_sessions_tab() {
             self.render_sessions_page(colors, cx)
@@ -4049,15 +4137,15 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_reopen_tab))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
-            .on_action(cx.listener(|this, _: &SelectTab1, _, cx| this.select_tab_slot(1, cx)))
-            .on_action(cx.listener(|this, _: &SelectTab2, _, cx| this.select_tab_slot(2, cx)))
-            .on_action(cx.listener(|this, _: &SelectTab3, _, cx| this.select_tab_slot(3, cx)))
-            .on_action(cx.listener(|this, _: &SelectTab4, _, cx| this.select_tab_slot(4, cx)))
-            .on_action(cx.listener(|this, _: &SelectTab5, _, cx| this.select_tab_slot(5, cx)))
-            .on_action(cx.listener(|this, _: &SelectTab6, _, cx| this.select_tab_slot(6, cx)))
-            .on_action(cx.listener(|this, _: &SelectTab7, _, cx| this.select_tab_slot(7, cx)))
-            .on_action(cx.listener(|this, _: &SelectTab8, _, cx| this.select_tab_slot(8, cx)))
-            .on_action(cx.listener(|this, _: &SelectTab9, _, cx| this.select_tab_slot(9, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab1, w, cx| this.select_tab_slot(1, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab2, w, cx| this.select_tab_slot(2, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab3, w, cx| this.select_tab_slot(3, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab4, w, cx| this.select_tab_slot(4, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab5, w, cx| this.select_tab_slot(5, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab6, w, cx| this.select_tab_slot(6, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab7, w, cx| this.select_tab_slot(7, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab8, w, cx| this.select_tab_slot(8, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab9, w, cx| this.select_tab_slot(9, w, cx)))
             .on_action(cx.listener(Self::on_new_window))
             .on_action(cx.listener(Self::on_new_folder))
             .on_action(cx.listener(Self::on_focus_folder_search))
