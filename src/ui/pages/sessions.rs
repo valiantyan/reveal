@@ -124,22 +124,12 @@ impl SessionsPage {
         self.snapshot = snapshot;
     }
 
-    pub fn editing_tab_id(&self) -> Option<TabId> {
-        self.editing_tab_id
-    }
-
     pub fn is_editing(&self) -> bool {
         self.editing_tab_id.is_some()
     }
 
     pub fn clear_editing(&mut self) {
         self.editing_tab_id = None;
-    }
-
-    pub fn clear_editing_if(&mut self, id: TabId) {
-        if self.editing_tab_id == Some(id) {
-            self.editing_tab_id = None;
-        }
     }
 
     pub fn clear_add_input(&mut self, cx: &mut Context<Self>) {

@@ -403,13 +403,15 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let sessions_edit_visible = self.tab_bar.active().is_sessions_tab()
+            && self.search.results.is_none()
+            && self.sessions_page.read(cx).is_editing();
         let target = resolve_escape_target(EscapeContext {
             has_context_menu: self.context_menu.is_some(),
             has_conflict: !self.conflict_queue.is_empty(),
             has_confirm_perm_delete: self.confirm_perm_delete.is_some(),
             show_settings: self.show_settings,
-            has_inline_edit: self.renaming_path.is_some()
-                || self.sessions_page.read(cx).is_editing(),
+            has_inline_edit: self.renaming_path.is_some() || sessions_edit_visible,
             has_live_search: self.search.results.is_some(),
             is_pinned_search_tab: self.tab_bar.active().is_search_tab(),
         });

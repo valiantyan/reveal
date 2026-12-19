@@ -51,7 +51,12 @@ impl SettingsModal {
             |_, input, event: &InputEvent, _, cx| match event {
                 InputEvent::Submit(raw) => {
                     let expanded = parse_user_path(raw);
-                    if expanded.is_dir() {
+                    if !expanded.is_absolute() {
+                        cx.emit(SettingsModalEvent::Toast {
+                            message: "请输入以 / 或 ~ 开头的绝对路径".into(),
+                            is_error: true,
+                        });
+                    } else if expanded.is_dir() {
                         cx.emit(SettingsModalEvent::AddRoot(expanded));
                         input.update(cx, |i, cx| i.set_value("", cx));
                     } else {

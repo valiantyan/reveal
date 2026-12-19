@@ -2,7 +2,7 @@ use super::{DirLoadError, WorkspaceView, persist_all_sessions};
 use crate::config::{AppConfig, WindowSession};
 use crate::fs::{TransferEvent, TransferOp, list_directory};
 use crate::macos::list_mounted_volumes;
-use crate::model::{TabKind, ViewMode};
+use crate::model::TabKind;
 use gpui::Context;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -246,17 +246,7 @@ impl WorkspaceView {
                 }
                 if let Some(renaming) = this.renaming_path.clone() {
                     if let Some(idx) = this.entries.iter().position(|e| e.path == renaming) {
-                        match this.tab_bar.active().view_mode {
-                            ViewMode::List => {
-                                this.list_scroll
-                                    .scroll_to_item(idx, gpui::ScrollStrategy::Nearest);
-                            }
-                            ViewMode::Grid => {
-                                let row = idx / this.last_grid_cols.max(1);
-                                this.grid_scroll
-                                    .scroll_to_item(row, gpui::ScrollStrategy::Nearest);
-                            }
-                        }
+                        this.scroll_to_entry(idx, gpui::ScrollStrategy::Nearest);
                     } else if check_renaming {
                         this.renaming_path = None;
                     }

@@ -224,7 +224,6 @@ impl WorkspaceView {
                                 let prev_active = this.tab_bar.active_id;
                                 this.tab_bar.close_other_tabs(tab_id);
                                 this.context_menu = None;
-                                this.prune_stale_session_edit(cx);
                                 if this.tab_bar.active_id != prev_active {
                                     this.reload_active_tab(cx);
                                 } else {
@@ -242,7 +241,6 @@ impl WorkspaceView {
                                 let prev_active = this.tab_bar.active_id;
                                 this.tab_bar.close_tabs_to_right(tab_id);
                                 this.context_menu = None;
-                                this.prune_stale_session_edit(cx);
                                 if this.tab_bar.active_id != prev_active {
                                     this.reload_active_tab(cx);
                                 } else {

@@ -1,7 +1,7 @@
 use super::{WorkspaceView, is_browsable_dir};
 use crate::config::{SessionState, WindowSession, parse_user_path};
 use crate::macos::open_path;
-use crate::model::{TabBarModel, TabId, TabKind, ViewMode};
+use crate::model::{TabBarModel, TabId, TabKind};
 use crate::ui::actions::{OpenBookmarks, OpenSessions};
 use crate::ui::pages::{SessionPageSnapshot, SessionTabRow};
 use gpui::{Context, Window};
@@ -33,7 +33,6 @@ impl WorkspaceView {
         }
         let prev_active = self.tab_bar.active_id;
         if self.tab_bar.close_tab(id, false) {
-            self.sessions_page.update(cx, |p, _| p.clear_editing_if(id));
             if self.tab_bar.active_id != prev_active {
                 self.reload_active_tab(cx);
             } else {
@@ -72,23 +71,12 @@ impl WorkspaceView {
             return;
         };
         if let Some(idx) = self.entries.iter().position(|e| e.path == target) {
-            let view_mode = self.tab_bar.active().view_mode;
             let tab = self.tab_bar.active_mut();
             tab.selected.clear();
             tab.selected.insert(target);
             tab.focus_index = Some(idx);
             tab.anchor_index = Some(idx);
-            match view_mode {
-                ViewMode::List => {
-                    self.list_scroll
-                        .scroll_to_item(idx, gpui::ScrollStrategy::Center);
-                }
-                ViewMode::Grid => {
-                    let row = idx / self.last_grid_cols.max(1);
-                    self.grid_scroll
-                        .scroll_to_item(row, gpui::ScrollStrategy::Center);
-                }
-            }
+            self.scroll_to_entry(idx, gpui::ScrollStrategy::Center);
         }
     }
 
@@ -216,14 +204,6 @@ impl WorkspaceView {
         } else {
             // 路径不存在时保留焦点与输入内容，方便用户直接修正拼写
             self.show_toast(format!("路径不存在: {}", path.display()), true, cx);
-        }
-    }
-
-    pub(crate) fn prune_stale_session_edit(&self, cx: &mut Context<Self>) {
-        if let Some(edit_id) = self.sessions_page.read(cx).editing_tab_id()
-            && !self.tab_bar.tabs.iter().any(|t| t.id == edit_id)
-        {
-            self.sessions_page.update(cx, |p, _| p.clear_editing());
         }
     }
 

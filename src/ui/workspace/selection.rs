@@ -223,6 +223,18 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    pub(super) fn scroll_to_entry(&self, idx: usize, strategy: gpui::ScrollStrategy) {
+        match self.tab_bar.active().view_mode {
+            ViewMode::List => {
+                self.list_scroll.scroll_to_item(idx, strategy);
+            }
+            ViewMode::Grid => {
+                let row = idx / self.last_grid_cols.max(1);
+                self.grid_scroll.scroll_to_item(row, strategy);
+            }
+        }
+    }
+
     pub(super) fn step_selection(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
         if self.tab_bar.active().is_builtin_page() && self.search.results.is_none() {
             return;
@@ -233,17 +245,7 @@ impl WorkspaceView {
             return;
         };
         self.select_index(next, false, extend, cx);
-        match self.tab_bar.active().view_mode {
-            ViewMode::List => {
-                self.list_scroll
-                    .scroll_to_item(next, gpui::ScrollStrategy::Nearest);
-            }
-            ViewMode::Grid => {
-                let row = next / self.last_grid_cols.max(1);
-                self.grid_scroll
-                    .scroll_to_item(row, gpui::ScrollStrategy::Nearest);
-            }
-        }
+        self.scroll_to_entry(next, gpui::ScrollStrategy::Nearest);
     }
 }
 

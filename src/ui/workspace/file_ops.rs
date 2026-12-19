@@ -1,7 +1,6 @@
 use super::WorkspaceView;
 use crate::fs::{TransferOp, move_to_trash, rename_entry};
 use crate::macos::ClipboardIntent;
-use crate::model::ViewMode;
 use crate::ui::actions::{
     CopyFiles, CutFiles, MovePasteFiles, PasteFiles, PermanentDeleteSelected, TrashSelected,
 };
@@ -26,17 +25,7 @@ impl WorkspaceView {
             i += 1;
         });
         if let Some(idx) = target_idx {
-            match self.tab_bar.active().view_mode {
-                ViewMode::List => {
-                    self.list_scroll
-                        .scroll_to_item(idx, gpui::ScrollStrategy::Nearest);
-                }
-                ViewMode::Grid => {
-                    let row = idx / self.last_grid_cols.max(1);
-                    self.grid_scroll
-                        .scroll_to_item(row, gpui::ScrollStrategy::Nearest);
-                }
-            }
+            self.scroll_to_entry(idx, gpui::ScrollStrategy::Nearest);
         }
 
         let name = path
