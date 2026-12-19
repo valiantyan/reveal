@@ -114,6 +114,8 @@ pub struct WorkspaceView {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) tab_bar: TabBarModel,
     entries: Vec<FileEntry>,
+    loaded_dir: Option<PathBuf>,
+    dir_load_gen: u64,
     load_error: Option<DirLoadError>,
     list_scroll: UniformListScrollHandle,
     grid_scroll: UniformListScrollHandle,
@@ -349,6 +351,8 @@ impl WorkspaceView {
             focus_handle,
             tab_bar,
             entries: Vec::new(),
+            loaded_dir: None,
+            dir_load_gen: 0,
             load_error: None,
             list_scroll: UniformListScrollHandle::new(),
             grid_scroll: UniformListScrollHandle::new(),
@@ -588,27 +592,66 @@ impl WorkspaceView {
         }
     }
 
+    /// 后台异步加载目录条目，带代际校验防快速切 Tab 串页，绝不阻塞 UI 主线程首帧
+    fn spawn_directory_load(&mut self, dir: PathBuf, check_renaming: bool, cx: &mut Context<Self>) {
+        self.dir_load_gen = self.dir_load_gen.wrapping_add(1);
+        let gen_id = self.dir_load_gen;
+        let show_hidden = self.show_hidden;
+        let sort = self.tab_bar.active().sort;
+        if self.loaded_dir.as_ref() != Some(&dir) {
+            self.entries.clear();
+            self.load_error = None;
+        }
+        let dir_for_bg = dir.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { list_directory(&dir_for_bg, show_hidden, sort) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.dir_load_gen != gen_id {
+                    return;
+                }
+                match result {
+                    Ok(list) => {
+                        this.entries = list;
+                        this.loaded_dir = Some(dir);
+                        this.load_error = None;
+                    }
+                    Err(e) => {
+                        this.entries.clear();
+                        this.loaded_dir = None;
+                        this.load_error = Some(DirLoadError::from_anyhow(dir, &e));
+                    }
+                }
+                if let Some(renaming) = this.renaming_path.clone() {
+                    if let Some(idx) = this.entries.iter().position(|e| e.path == renaming) {
+                        match this.tab_bar.active().view_mode {
+                            ViewMode::List => {
+                                this.list_scroll
+                                    .scroll_to_item(idx, gpui::ScrollStrategy::Nearest);
+                            }
+                            ViewMode::Grid => {
+                                let row = idx / this.last_grid_cols.max(1);
+                                this.grid_scroll
+                                    .scroll_to_item(row, gpui::ScrollStrategy::Nearest);
+                            }
+                        }
+                    } else if check_renaming {
+                        this.renaming_path = None;
+                    }
+                }
+                this.reconcile_selection_with_entries();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// 轻量后台刷新：仅刷新目录条目，绝不打断正在进行的原地重命名或已打开的右键菜单
     fn refresh_directory_entries(&mut self, cx: &mut Context<Self>) {
         if let TabKind::Directory(dir) = self.tab_bar.active().kind.clone() {
-            let sort = self.tab_bar.active().sort;
-            match list_directory(&dir, self.show_hidden, sort) {
-                Ok(list) => {
-                    self.entries = list;
-                    self.load_error = None;
-                }
-                Err(e) => {
-                    self.entries.clear();
-                    self.load_error = Some(DirLoadError::from_anyhow(dir.clone(), &e));
-                }
-            }
-            if let Some(renaming) = &self.renaming_path
-                && std::fs::symlink_metadata(renaming).is_err()
-            {
-                self.renaming_path = None;
-            }
-            self.reconcile_selection_with_entries();
-            cx.notify();
+            self.spawn_directory_load(dir, true, cx);
         }
     }
 
@@ -629,25 +672,16 @@ impl WorkspaceView {
         match self.tab_bar.active().kind.clone() {
             TabKind::Directory(dir) => {
                 self.invalidate_pending_search();
-                let sort = self.tab_bar.active().sort;
-                match list_directory(&dir, self.show_hidden, sort) {
-                    Ok(list) => {
-                        self.entries = list;
-                        self.load_error = None;
-                    }
-                    Err(e) => {
-                        self.entries.clear();
-                        self.load_error = Some(DirLoadError::from_anyhow(dir.clone(), &e));
-                    }
-                }
                 self.search_results = None;
-                self.reconcile_selection_with_entries();
                 self.search_input.update(cx, |i, cx| i.set_value("", cx));
+                self.spawn_directory_load(dir, false, cx);
                 cx.notify();
             }
             TabKind::Search(pinned) => {
                 // 切入搜索 Tab 时先清空上一标签页条目并立刻重绘，防止扫描完成前串页误操作
+                self.dir_load_gen = self.dir_load_gen.wrapping_add(1);
                 self.entries.clear();
+                self.loaded_dir = None;
                 self.load_error = None;
                 self.search_results = None;
                 self.tab_bar.active_mut().clear_selection();

@@ -47,11 +47,19 @@ impl Default for AppConfig {
             index_roots,
             excluded_dirs: vec![
                 "Library/Caches".into(),
+                "Library/Developer/CoreSimulator".into(),
+                "Library/Android".into(),
+                "Library/pnpm".into(),
                 ".Trash".into(),
                 "node_modules".into(),
                 "target".into(),
                 ".git/objects".into(),
                 ".cargo/registry".into(),
+                ".rustup".into(),
+                ".gradle".into(),
+                ".konan".into(),
+                ".npm".into(),
+                "go/pkg/mod".into(),
                 ".cache".into(),
                 "DerivedData".into(),
             ],
@@ -101,9 +109,9 @@ impl WindowSession {
         self.tabs
             .into_iter()
             .enumerate()
-            .filter_map(|(i, pt)| {
+            .map(|(i, pt)| {
                 let mut tab = match pt.kind {
-                    TabKind::Directory(path) if path.exists() => {
+                    TabKind::Directory(path) => {
                         TabState::new_directory((i + 1) as u64, path, pt.view_mode)
                     }
                     TabKind::Search(PinnedSearch {
@@ -119,10 +127,9 @@ impl WindowSession {
                         },
                         pt.view_mode,
                     ),
-                    _ => return None,
                 };
                 tab.pinned = pt.pinned;
-                Some(tab)
+                tab
             })
             .collect()
     }

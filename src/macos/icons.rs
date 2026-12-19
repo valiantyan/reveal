@@ -433,7 +433,16 @@ fn rgba_to_gpui_render_image(mut rgba: RgbaImage) -> RenderImage {
 }
 
 fn decode_thumbnail(path: &Path, max_dim: u32) -> Option<RenderImage> {
-    let reader = image::ImageReader::open(path).ok()?;
+    // 超过 25 MB 的超大图片直接回退到类型图标，避免网格视图并发解码引发内存峰值
+    if std::fs::metadata(path).ok()?.len() > 25 * 1024 * 1024 {
+        return None;
+    }
+    let mut reader = image::ImageReader::open(path).ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
     let dyn_img = reader.decode().ok()?;
     let thumb = dyn_img.thumbnail(max_dim, max_dim).to_rgba8();
     Some(rgba_to_gpui_render_image(thumb))

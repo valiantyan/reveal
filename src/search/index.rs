@@ -19,6 +19,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const SNAPSHOT_MAGIC: &[u8; 4] = b"RVL2";
 const COMPACT_RECORD_BYTES: usize = 31;
 const PARALLEL_SEARCH_THRESHOLD: usize = 24_000;
+const SNAPSHOT_FRESH_TTL: Duration = Duration::from_secs(6 * 3600);
+// 为增量 FSEvents 预留少量余量，避免首条文件变动触发 400MB+ 大 Vec 翻倍扩容
+const ARENA_HEADROOM_BYTES: usize = 2 * 1024 * 1024;
+const ENTRIES_HEADROOM: usize = 16_384;
 
 #[inline]
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -129,6 +133,16 @@ struct IndexData {
 }
 
 impl IndexData {
+    fn shrink_to_fit(&mut self) {
+        self.path_arena
+            .shrink_to(self.path_arena.len().saturating_add(ARENA_HEADROOM_BYTES));
+        self.entries
+            .shrink_to(self.entries.len().saturating_add(ENTRIES_HEADROOM));
+        self.path_hash_to_idx
+            .shrink_to(self.entries.len().saturating_add(ENTRIES_HEADROOM));
+        self.hash_collisions.shrink_to_fit();
+    }
+
     fn with_capacity(entry_cap: usize, arena_cap: usize) -> Self {
         Self {
             path_arena: Vec::with_capacity(arena_cap),
@@ -372,13 +386,15 @@ impl GlobalIndex {
             .ok();
     }
 
-    /// 启动加载缓存快照，随后后台并行校对并开启 macOS FSEvents 实时增量监听
+    /// 启动加载缓存快照：若快照有效则立刻挂载 FSEvents；6 小时内新鲜快照跳过冗余冷启全盘重扫，避免双份峰值内存
     pub fn start(self: &Arc<Self>) {
         let this = Arc::clone(self);
         std::thread::Builder::new()
             .name("reveal-index-boot".into())
             .spawn(move || {
                 *this.status.write() = IndexStatus::LoadingCache;
+                let snapshot_fresh = snapshot_is_fresh(&this.cache_path, SNAPSHOT_FRESH_TTL);
+                let mut loaded_ok = false;
                 if let Ok(loaded) = load_snapshot_data(&this.cache_path)
                     && !loaded.entries.is_empty()
                 {
@@ -388,8 +404,13 @@ impl GlobalIndex {
                         count,
                         elapsed_ms: 0,
                     };
+                    loaded_ok = true;
+                    // 缓存就绪后立刻挂载 FSEvents，确保启动窗口期内的文件变动不丢失
+                    this.start_fs_watcher();
                 }
-                // 先完成全量扫描再开启 FSEvents；若被新配置重建取代则由新任务负责启动监听
+                if loaded_ok && snapshot_fresh {
+                    return;
+                }
                 if this.rebuild_blocking() {
                     this.start_fs_watcher();
                 }
@@ -416,7 +437,10 @@ impl GlobalIndex {
         let roots = self.roots.read().clone();
         let excluded = self.excluded.read().clone();
 
-        *self.status.write() = IndexStatus::Scanning;
+        let had_entries = !self.data.read().entries.is_empty();
+        if !had_entries {
+            *self.status.write() = IndexStatus::Scanning;
+        }
         let Some(new_data) = scan_roots_cancellable(&roots, &excluded, &self.rebuild_gen, gen_id)
         else {
             return false;
@@ -882,7 +906,16 @@ fn scan_roots_cancellable(
             data.upsert(&path, is_dir, size, modified);
         }
     }
+    data.shrink_to_fit();
     Some(data)
+}
+
+fn snapshot_is_fresh(path: &Path, ttl: Duration) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|mtime| mtime.elapsed().ok())
+        .is_some_and(|age| age <= ttl)
 }
 
 #[cfg(test)]
@@ -937,12 +970,13 @@ fn load_snapshot_data(path: &Path) -> Result<IndexData> {
         anyhow::bail!("快照文件完整性校验失败");
     }
 
-    let mut path_arena = vec![0u8; arena_len as usize];
+    let mut path_arena = Vec::with_capacity((arena_len as usize).saturating_add(ARENA_HEADROOM_BYTES));
+    path_arena.resize(arena_len as usize, 0);
     r.read_exact(&mut path_arena)?;
 
     let count = entry_count as usize;
-    let mut entries = Vec::with_capacity(count);
-    let mut path_hash_to_idx = HashMap::with_capacity(count);
+    let mut entries = Vec::with_capacity(count.saturating_add(ENTRIES_HEADROOM));
+    let mut path_hash_to_idx = HashMap::with_capacity(count.saturating_add(ENTRIES_HEADROOM));
     let mut hash_collisions = Vec::new();
 
     let mut rec = [0u8; COMPACT_RECORD_BYTES];
@@ -1107,6 +1141,39 @@ mod tests {
             "1 万条索引搜索耗时过长: {:.2}ms",
             res.elapsed_ms
         );
+    }
+
+    #[test]
+    fn fresh_snapshot_skips_redundant_cold_start_rebuild() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("alpha.rs"), "fn a() {}").unwrap();
+
+        let cache_file = dir.path().join("cache/index.bin");
+        let idx1 = GlobalIndex::new(vec![root.clone()], Vec::new(), cache_file.clone());
+        assert!(idx1.rebuild_blocking());
+        assert_eq!(idx1.entry_count(), 1);
+        assert!(snapshot_is_fresh(&cache_file, SNAPSHOT_FRESH_TTL));
+
+        // 启动前额外写入一个文件；若冷启动复用新鲜快照，应直接加载 1 条而不触发耗时全盘重扫
+        std::fs::write(root.join("beta_after_snapshot.rs"), "fn b() {}").unwrap();
+        let idx2 = GlobalIndex::new(vec![root], Vec::new(), cache_file);
+        idx2.start();
+        for _ in 0..50 {
+            if matches!(idx2.status(), IndexStatus::Ready { .. }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(
+            idx2.status(),
+            IndexStatus::Ready {
+                count: 1,
+                elapsed_ms: 0
+            }
+        ));
+        assert_eq!(idx2.entry_count(), 1);
     }
 
     #[cfg(target_os = "macos")]
