@@ -1,0 +1,41 @@
+[package]
+name = "reveal"
+version = "0.1.0"
+edition = "2024"
+description = "基于 Rust 和 GPUI 构建的 macOS 原生浏览器标签式文件管理器"
+
+[dependencies]
+gpui = "0.3"
+gpui_platform = { version = "0.3", features = ["runtime_shaders", "font-kit"] }
+nucleo-matcher = "0.3"
+jwalk = "0.9"
+notify = "9"
+trash = "5.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+postcard = { version = "1", features = ["use-std"] }
+dirs = "6"
+chrono = "0.4"
+anyhow = "1"
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+smallvec = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSURL", "NSData", "NSGeometry", "NSDictionary"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSWorkspace",
+    "NSImage",
+    "NSImageRep",
+    "NSBitmapImageRep",
+    "NSGraphicsContext",
+    "NSPasteboard",
+    "NSPasteboardItem",
+    "NSGraphics",
+] }
+
+[dev-dependencies]
+tempfile = "3"
