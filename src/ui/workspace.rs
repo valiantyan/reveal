@@ -700,6 +700,7 @@ impl WorkspaceView {
         &mut self,
         id: TabId,
         notify_when_last: bool,
+        success_toast: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -724,8 +725,17 @@ impl WorkspaceView {
                 cx.notify();
             }
             self.sync_watched_dirs();
-            self.save_session_or_toast(cx);
             window.focus(&self.focus_handle, cx);
+            match self.save_session() {
+                Ok(()) => {
+                    if let Some(msg) = success_toast {
+                        self.show_toast(msg, false, cx);
+                    }
+                }
+                Err(err) => {
+                    self.show_toast(format!("写入 session.json 失败: {err}"), true, cx);
+                }
+            }
             true
         } else {
             if notify_when_last {
@@ -1629,7 +1639,7 @@ impl WorkspaceView {
 
     fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.tab_bar.active_id;
-        self.close_tab_by_id(id, false, window, cx);
+        self.close_tab_by_id(id, false, None, window, cx);
     }
 
     fn on_reopen_tab(&mut self, _: &ReopenTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -2160,7 +2170,7 @@ impl WorkspaceView {
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(move |this, _, window, cx| {
-                            this.close_tab_by_id(id, false, window, cx);
+                            this.close_tab_by_id(id, false, None, window, cx);
                         }),
                     )
                     .on_mouse_down(
@@ -2263,7 +2273,7 @@ impl WorkspaceView {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
-                                        this.close_tab_by_id(id, false, window, cx);
+                                        this.close_tab_by_id(id, false, None, window, cx);
                                     }),
                                 )
                                 .child(self.render_sf_icon(
@@ -2486,6 +2496,7 @@ impl WorkspaceView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
                             let handle = this.path_input.read(cx).focus_handle(cx);
                             if !handle.is_focused(window) {
                                 window.focus(&handle, cx);

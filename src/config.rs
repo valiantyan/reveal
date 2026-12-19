@@ -450,15 +450,17 @@ impl BookmarkStore {
         self.items.len() != before
     }
 
-    pub fn move_by_offset(&mut self, id: u64, delta: isize) -> bool {
-        let Some(idx) = self.items.iter().position(|b| b.id == id) else {
-            return false;
-        };
-        let target = idx as isize + delta;
-        if target < 0 || target as usize >= self.items.len() {
+    pub fn swap_by_id(&mut self, a: u64, b: u64) -> bool {
+        if a == b {
             return false;
         }
-        self.items.swap(idx, target as usize);
+        let Some(idx_a) = self.items.iter().position(|item| item.id == a) else {
+            return false;
+        };
+        let Some(idx_b) = self.items.iter().position(|item| item.id == b) else {
+            return false;
+        };
+        self.items.swap(idx_a, idx_b);
         true
     }
 
@@ -745,7 +747,7 @@ mod tests {
             "核心".into(),
             true
         ));
-        assert!(store.move_by_offset(b2.id, -1));
+        assert!(store.swap_by_id(b2.id, b1.id));
         assert_eq!(store.items[0].id, b2.id);
 
         assert!(!store.toggle_path(PathBuf::from("/tmp/core")));

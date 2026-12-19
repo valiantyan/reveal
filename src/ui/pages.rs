@@ -176,10 +176,14 @@ impl WorkspaceView {
             );
         }
 
+        let visible_ids: Vec<u64> = filtered.iter().map(|b| b.id).collect();
         let rows: Vec<AnyElement> = filtered
             .into_iter()
-            .map(|bm| {
+            .enumerate()
+            .map(|(row_idx, bm)| {
                 let bm_id = bm.id;
+                let prev_id = row_idx.checked_sub(1).and_then(|i| visible_ids.get(i).copied());
+                let next_id = visible_ids.get(row_idx + 1).copied();
                 let bm_path = bm.path.clone();
                 let bm_path_newtab = bm.path.clone();
                 let bm_for_edit = bm.clone();
@@ -289,15 +293,24 @@ impl WorkspaceView {
                             ))
                             .child(circle_btn(("bm-up", bm_id), "↑", colors).on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| this.move_bookmark(bm_id, -1, cx)),
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(target_id) = prev_id {
+                                        this.swap_bookmarks(bm_id, target_id, cx);
+                                    }
+                                }),
                             ))
                             .child(circle_btn(("bm-down", bm_id), "↓", colors).on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| this.move_bookmark(bm_id, 1, cx)),
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(target_id) = next_id {
+                                        this.swap_bookmarks(bm_id, target_id, cx);
+                                    }
+                                }),
                             ))
                             .child(pill_btn(("bm-edit", bm_id), "编辑", colors, false).on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
                                     this.begin_edit_bookmark(bm_for_edit.clone(), window, cx);
                                 }),
                             ))
@@ -713,6 +726,7 @@ impl WorkspaceView {
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
                                                     this.begin_edit_session_tab(
                                                         id,
                                                         current_addr_for_edit.clone(),
@@ -1062,10 +1076,10 @@ impl WorkspaceView {
         }
     }
 
-    pub(crate) fn move_bookmark(&mut self, id: u64, delta: isize, cx: &mut Context<Self>) {
+    pub(crate) fn swap_bookmarks(&mut self, a: u64, b: u64, cx: &mut Context<Self>) {
         let save_res = {
             let mut store = self.services.bookmarks.write();
-            if store.move_by_offset(id, delta) {
+            if store.swap_by_id(a, b) {
                 Some(store.save())
             } else {
                 None
@@ -1169,9 +1183,13 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.close_tab_by_id(id, true, window, cx) {
-            self.show_toast("已删除会话记录并更新 session.json", false, cx);
-        }
+        self.close_tab_by_id(
+            id,
+            true,
+            Some("已删除会话记录并更新 session.json"),
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn reload_session_from_disk(
