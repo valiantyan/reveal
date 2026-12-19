@@ -139,78 +139,118 @@ impl WorkspaceView {
 
         let (pos, items): (Point<Pixels>, Vec<AnyElement>) = match menu {
             ContextMenuState::Tab { tab_id, position } => {
-                let pinned = self
-                    .tab_bar
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == tab_id)
-                    .map(|t| t.pinned)
-                    .unwrap_or(false);
-                (
-                    position,
-                    vec![
+                let tab_snapshot = self.tab_bar.tabs.iter().find(|t| t.id == tab_id);
+                let pinned = tab_snapshot.map(|t| t.pinned).unwrap_or(false);
+                let is_dir = tab_snapshot.is_some_and(|t| t.is_directory_tab());
+                let tab_addr = tab_snapshot
+                    .map(|t| t.address_display())
+                    .unwrap_or_default();
+                let tab_dir = tab_snapshot.map(|t| t.current_dir().clone());
+                let is_bookmarked = is_dir
+                    && tab_dir.as_ref().is_some_and(|d| {
+                        self.services.bookmarks.read().find_by_path(d).is_some()
+                    });
+
+                let mut tab_items = vec![
+                    menu_btn(
+                        "cm-pin",
+                        if pinned { "取消固定标签" } else { "固定标签页" },
+                        false,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.toggle_pin_tab(tab_id, cx);
+                        }),
+                    )
+                    .into_any_element(),
+                    menu_btn("cm-copy-addr", "复制绝对路径", false)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    tab_addr.clone(),
+                                ));
+                                this.show_toast("已复制标签页路径", false, cx);
+                            }),
+                        )
+                        .into_any_element(),
+                ];
+
+                if is_dir
+                    && let Some(dir) = tab_dir
+                {
+                    tab_items.push(
                         menu_btn(
-                            "cm-pin",
-                            if pinned { "取消固定标签" } else { "固定标签页" },
+                            "cm-bookmark",
+                            if is_bookmarked {
+                                "从收藏夹移除"
+                            } else {
+                                "添加到收藏夹"
+                            },
                             false,
                         )
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
-                                this.tab_bar.toggle_pin(tab_id);
                                 this.context_menu = None;
-                                this.save_session();
-                                cx.notify();
+                                this.toggle_bookmark_path(dir.clone(), cx);
                             }),
                         )
                         .into_any_element(),
-                        menu_btn("cm-dup", "复制标签页", false)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.tab_bar.duplicate_tab(tab_id);
-                                    this.context_menu = None;
+                    );
+                }
+
+                tab_items.extend([
+                    menu_btn("cm-dup", "复制标签页", false)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.tab_bar.duplicate_tab(tab_id);
+                                this.context_menu = None;
+                                this.reload_active_tab(cx);
+                                this.save_session();
+                            }),
+                        )
+                        .into_any_element(),
+                    menu_btn("cm-close-other", "关闭其他标签页", false)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                let prev_active = this.tab_bar.active_id;
+                                this.tab_bar.close_other_tabs(tab_id);
+                                this.context_menu = None;
+                                if this.tab_bar.active_id != prev_active {
                                     this.reload_active_tab(cx);
-                                    this.save_session();
-                                }),
-                            )
-                            .into_any_element(),
-                        menu_btn("cm-close-other", "关闭其他标签页", false)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    let prev_active = this.tab_bar.active_id;
-                                    this.tab_bar.close_other_tabs(tab_id);
-                                    this.context_menu = None;
-                                    if this.tab_bar.active_id != prev_active {
-                                        this.reload_active_tab(cx);
-                                    } else {
-                                        cx.notify();
-                                    }
-                                    this.sync_watched_dirs();
-                                    this.save_session();
-                                }),
-                            )
-                            .into_any_element(),
-                        menu_btn("cm-close-right", "关闭右侧标签页", false)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    let prev_active = this.tab_bar.active_id;
-                                    this.tab_bar.close_tabs_to_right(tab_id);
-                                    this.context_menu = None;
-                                    if this.tab_bar.active_id != prev_active {
-                                        this.reload_active_tab(cx);
-                                    } else {
-                                        cx.notify();
-                                    }
-                                    this.sync_watched_dirs();
-                                    this.save_session();
-                                }),
-                            )
-                            .into_any_element(),
-                    ],
-                )
+                                } else {
+                                    cx.notify();
+                                }
+                                this.sync_watched_dirs();
+                                this.save_session();
+                            }),
+                        )
+                        .into_any_element(),
+                    menu_btn("cm-close-right", "关闭右侧标签页", false)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                let prev_active = this.tab_bar.active_id;
+                                this.tab_bar.close_tabs_to_right(tab_id);
+                                this.context_menu = None;
+                                if this.tab_bar.active_id != prev_active {
+                                    this.reload_active_tab(cx);
+                                } else {
+                                    cx.notify();
+                                }
+                                this.sync_watched_dirs();
+                                this.save_session();
+                            }),
+                        )
+                        .into_any_element(),
+                ]);
+                (position, tab_items)
             }
             ContextMenuState::Entry {
                 path,
@@ -242,6 +282,23 @@ impl WorkspaceView {
                                 }),
                             )
                             .into_any_element(),
+                    );
+                    let p_bm = path.clone();
+                    let is_bm = self.services.bookmarks.read().find_by_path(&path).is_some();
+                    list.push(
+                        menu_btn(
+                            "em-bookmark",
+                            if is_bm { "从收藏夹移除" } else { "添加到收藏夹" },
+                            false,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.toggle_bookmark_path(p_bm.clone(), cx);
+                            }),
+                        )
+                        .into_any_element(),
                     );
                 }
                 let p3 = path.clone();
