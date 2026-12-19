@@ -63,10 +63,15 @@ impl WorkspaceView {
         self.search.invalidate();
     }
 
-    /// 清空搜索结果并同步清理归属标签上残留的搜索命中选区与游标索引
+    /// 清空搜索结果并同步清理归属标签（含刚关闭进入恢复栈的标签）上残留的搜索命中选区与游标索引
     pub(crate) fn clear_search_results(&mut self) {
         if let Some(owner_id) = self.search.take_results_owner()
-            && let Some(tab) = self.tab_bar.tabs.iter_mut().find(|t| t.id == owner_id)
+            && let Some(tab) = self
+                .tab_bar
+                .tabs
+                .iter_mut()
+                .chain(self.tab_bar.closed_stack.iter_mut())
+                .find(|t| t.id == owner_id)
         {
             tab.clear_selection();
         }
