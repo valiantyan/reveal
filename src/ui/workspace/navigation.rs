@@ -83,11 +83,11 @@ impl WorkspaceView {
     pub(crate) fn reload_active_tab(&mut self, cx: &mut Context<Self>) {
         self.renaming_path = None;
         self.context_menu = None;
+        self.clear_search_results();
         self.sync_address_bar(cx);
         match self.tab_bar.active().kind.clone() {
             TabKind::Directory(dir) => {
                 self.invalidate_pending_search();
-                self.search.results = None;
                 self.search_input.update(cx, |i, cx| i.set_value("", cx));
                 self.spawn_directory_load(dir, false, cx);
                 cx.notify();
@@ -98,7 +98,6 @@ impl WorkspaceView {
                 self.entries.clear();
                 self.loaded_dir = None;
                 self.load_error = None;
-                self.search.results = None;
                 self.tab_bar.active_mut().clear_selection();
                 self.search.scope = pinned.scope;
                 self.search_input
@@ -112,7 +111,6 @@ impl WorkspaceView {
                 self.entries.clear();
                 self.loaded_dir = None;
                 self.load_error = None;
-                self.search.results = None;
                 self.search_input.update(cx, |i, cx| i.set_value("", cx));
                 self.tab_bar.active_mut().clear_selection();
                 cx.notify();

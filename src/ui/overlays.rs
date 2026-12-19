@@ -210,6 +210,7 @@ impl WorkspaceView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
+                                this.clear_search_results();
                                 this.tab_bar.duplicate_tab(tab_id);
                                 this.context_menu = None;
                                 this.reload_active_tab(cx);

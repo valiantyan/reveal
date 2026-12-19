@@ -15,7 +15,9 @@ impl WorkspaceView {
         colors: ThemeColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if let Some(err) = &self.load_error {
+        if self.search.results.is_none()
+            && let Some(err) = &self.load_error
+        {
             if err.is_permission_denied {
                 let is_trash = err.path.file_name().and_then(|n| n.to_str()) == Some(".Trash");
                 let target_path = err.path.clone();

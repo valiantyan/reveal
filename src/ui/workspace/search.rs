@@ -1,15 +1,16 @@
 use super::WorkspaceView;
-use crate::model::{PinnedSearch, SearchScope, TabKind};
+use crate::model::{PinnedSearch, SearchScope, TabId, TabKind};
 use crate::search::{SearchQuery, SearchResultSet, search_folder};
 use gpui::{Context, Focusable, Window};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// 封装实时搜索的代次控制、取消令牌、作用域与结果集
+/// 封装实时搜索的代次控制、取消令牌、归属标签、作用域与结果集
 pub(super) struct SearchState {
     pub scope: SearchScope,
     pub results: Option<SearchResultSet>,
+    owner_tab_id: Option<TabId>,
     generation: u64,
     cancel: Arc<AtomicBool>,
 }
@@ -19,6 +20,7 @@ impl Default for SearchState {
         Self {
             scope: SearchScope::Folder,
             results: None,
+            owner_tab_id: None,
             generation: 0,
             cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -42,11 +44,32 @@ impl SearchState {
     pub fn is_current(&self, generation: u64) -> bool {
         self.generation == generation
     }
+
+    pub fn set_results(&mut self, owner_tab_id: TabId, results: SearchResultSet) {
+        self.results = Some(results);
+        self.owner_tab_id = Some(owner_tab_id);
+    }
+
+    /// 清除搜索结果并返回其归属标签 ID（仅当确实存在结果时返回 Some）
+    pub fn take_results_owner(&mut self) -> Option<TabId> {
+        let had_results = self.results.take().is_some();
+        let owner = self.owner_tab_id.take();
+        had_results.then_some(owner).flatten()
+    }
 }
 
 impl WorkspaceView {
     pub(super) fn invalidate_pending_search(&mut self) {
         self.search.invalidate();
+    }
+
+    /// 清空搜索结果并同步清理归属标签上残留的搜索命中选区与游标索引
+    pub(crate) fn clear_search_results(&mut self) {
+        if let Some(owner_id) = self.search.take_results_owner()
+            && let Some(tab) = self.tab_bar.tabs.iter_mut().find(|t| t.id == owner_id)
+        {
+            tab.clear_selection();
+        }
     }
 
     pub(super) fn exit_search_tab_to_dir(&mut self, cx: &mut Context<Self>) {
@@ -63,9 +86,7 @@ impl WorkspaceView {
         self.renaming_path = None;
         if raw.trim().is_empty() {
             self.invalidate_pending_search();
-            if self.search.results.take().is_some() {
-                self.tab_bar.active_mut().clear_selection();
-            }
+            self.clear_search_results();
             if self.tab_bar.active().is_search_tab() {
                 self.exit_search_tab_to_dir(cx);
             } else {
@@ -91,6 +112,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let (generation, cancel) = self.search.begin_search();
+        let owner_tab_id = self.tab_bar.active_id;
         let query = SearchQuery::parse(&raw);
         let index = Arc::clone(&self.services.index);
 
@@ -115,7 +137,7 @@ impl WorkspaceView {
                             this.renaming_path = None;
                         }
                     }
-                    this.search.results = Some(result);
+                    this.search.set_results(owner_tab_id, result);
                     this.tab_bar.active_mut().clear_selection();
                     cx.notify();
                 }
@@ -168,9 +190,7 @@ impl WorkspaceView {
     pub(super) fn clear_live_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.renaming_path = None;
         self.invalidate_pending_search();
-        if self.search.results.take().is_some() {
-            self.tab_bar.active_mut().clear_selection();
-        }
+        self.clear_search_results();
         self.search_input.update(cx, |i, cx| i.set_value("", cx));
         if self.tab_bar.active().is_search_tab() {
             self.exit_search_tab_to_dir(cx);
@@ -201,5 +221,17 @@ mod tests {
         state.invalidate();
         assert!(cancel2.load(Ordering::Relaxed));
         assert!(!state.is_current(gen2));
+
+        assert_eq!(state.take_results_owner(), None);
+        state.set_results(
+            42,
+            SearchResultSet {
+                hits: Vec::new(),
+                total_matched: 0,
+                elapsed_ms: 0.0,
+            },
+        );
+        assert_eq!(state.take_results_owner(), Some(42));
+        assert_eq!(state.take_results_owner(), None);
     }
 }
