@@ -20,18 +20,18 @@ macOS 原生 Finder 在日常高频使用中存在三个难以忍受的痛点：
 
 ## 界面展示（实机自动化测试截图）
 
-### 深色液态玻璃 · 浏览器多标签与多类型文件图标
-开启 macOS 底层 `WindowBackgroundAppearance::Blurred` 真实穿透模糊，搭配悬浮磨砂侧边栏、镜面渐变胶囊标签页、全套原生 **SF Symbols** 语义图标以及 60+ 常见文件类型彩色微盾（并自动为符号链接叠加快捷箭头角标）。
+### 深色液态玻璃 · 一键固定多标签、绝对路径地址栏与横向书签栏
+开启 macOS 底层 `WindowBackgroundAppearance::Blurred` 真实穿透模糊，搭配悬浮磨砂侧边栏、镜面渐变胶囊标签页（每个标签左侧内置一键点击图钉，固定后靠左停驻并禁止误关）、常驻浏览器式绝对路径地址栏（内置复制与收藏星标）、可折叠横向书签栏，以及 60+ 常见文件类型彩色微盾与符号链接快捷角标。
 
 ![深色液态玻璃列表视图](docs/screenshots/01-dark-liquid-glass-list.png)
 
 ### 网格图标视图 · 液态玻璃文件卡片与实时图片缩略图
-支持 Retina 双档高清采样（列表 `48px` / 网格 `128px`），系统特殊目录（Desktop/Downloads/Documents/Applications 等）保留 macOS 原生徽章，常见开发/办公/媒体/压缩类型渲染为液态玻璃文件卡片 + 彩色扩展名胶囊，图片文件自动异步解码圆角缩略图。
+支持 Retina 双档高清采样（列表 `48px` / 网格 `128px`），常见开发/办公/媒体/压缩类型渲染为液态玻璃文件卡片 + 彩色扩展名胶囊，图片文件自动异步解码圆角缩略图。
 
 ![网格多类型图标视图](docs/screenshots/02-grid-multitype-icons.png)
 
 ### 零 Spotlight 毫秒级双模式搜索
-内置 `ext:`、`is:dir`、`is:file`、`size:>`/`size:<` 快捷过滤语法；当前目录支持多线程实时穿透扫描（下图中 0.5 ms 完成递归检索并高亮所在路径），全局模式支持百万级路径内存模糊匹配，按 `⌘↵` 可一键将结果固化为独立「搜索结果 Tab」。
+内置 `ext:`、`is:dir`、`is:file`、`size:>`/`size:<` 快捷过滤语法；当前目录支持多线程实时穿透扫描（下图中 `0.9 ms` 完成递归检索并展示所在路径），全局模式支持百万级路径内存模糊匹配，按 `⌘↵` 可一键将结果固化为独立「搜索结果 Tab」。
 
 ![零 Spotlight 毫秒级搜索](docs/screenshots/03-instant-search.png)
 
@@ -39,6 +39,16 @@ macOS 原生 Finder 在日常高频使用中存在三个难以忍受的痛点：
 自动跟随 macOS 深/浅外观，也可在工具栏一键切换 `跟随系统 / 深色 / 浅色` 三态，浅色模式下呈现清透冰霜玻璃与高对比可读排版。
 
 ![浅色冰霜液态玻璃视图](docs/screenshots/04-light-liquid-glass.png)
+
+### 收藏夹书签管理页（`reveal://bookmarks`）
+独立持久化至 `bookmarks.json`（防断电原子写入 + `.bak` 备份），支持按分组筛选、实时关键词搜索、自定义别名与路径、控制是否在顶部书签栏显示、可见列表相邻排序以及外部手工编辑后严格热重载。
+
+![收藏夹书签管理页](docs/screenshots/06-bookmarks-manager.png)
+
+### 已打开文件夹会话记录管理页（`reveal://sessions`）
+每次标签打开/关闭/跳转/固定/重排实时通过 `tmp → fsync → .bak → rename` 原子落盘至 `session.json`，即使突然断电或 `SIGKILL` 强退重启也能无损恢复全部窗口与固定标签；在会话管理页可直接对已记录的文件夹路径执行增、删、改、切换固定与从磁盘热重载。
+
+![已打开文件夹会话记录管理页](docs/screenshots/07-session-manager.png)
 
 ---
 
@@ -121,8 +131,10 @@ cargo clippy --all-targets -- -D warnings
 # 启动开发版
 cargo run
 
-# 一键构建并打包带原生 Dock 图标的 Reveal.app
+# 一键构建并打包带原生 Dock 图标与正式 Bundle 签名的 Reveal.app
 chmod +x scripts/bundle_macos.sh
 ./scripts/bundle_macos.sh
 open target/release/Reveal.app
 ```
+
+> **关于废纸篓（`~/.Trash`）完全磁盘访问权限持久化**：`scripts/bundle_macos.sh` 会在打包时自动执行 `codesign` 绑定 `Info.plist` 与 `com.valiantyan.reveal` 标识。如希望后续多次重编代码都无需在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」重新刷新授权，可在 macOS「钥匙串访问 → 证书助理 → 创建证书」建一张名为 `Reveal Local Dev` 的本地代码签名证书（或通过 `REVEAL_SIGN_IDENTITY` 环境变量指定），打包脚本会自动优先使用该固定证书签名。
