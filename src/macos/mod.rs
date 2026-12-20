@@ -1,3 +1,4 @@
+pub mod default_viewer;
 pub mod icons;
 pub mod pasteboard;
 
@@ -5,6 +6,9 @@ use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+pub use default_viewer::{
+    extract_cli_open_paths, is_default_file_viewer, parse_file_url_to_path, set_default_file_viewer,
+};
 pub use icons::{IconCache, IconSize, classify_file_badge};
 pub use pasteboard::{ClipboardIntent, FileClipboard};
 
@@ -49,7 +53,20 @@ pub fn open_in_terminal(dir: &Path) {
 }
 
 pub fn reveal_in_finder(path: &Path) {
-    let _ = Command::new("open").arg("-R").arg(path).spawn();
+    if default_viewer::is_ns_file_viewer_reveal() {
+        // 当 Reveal 接管 NSFileViewer 时，`open -R` 会回调到自身，改为显式调用系统 Finder 打开所在目录
+        let target = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        let _ = Command::new("open")
+            .args(["-b", "com.apple.finder"])
+            .arg(target)
+            .spawn();
+    } else {
+        let _ = Command::new("open").arg("-R").arg(path).spawn();
+    }
 }
 
 /// 打开 macOS「系统设置 -> 隐私与安全性 -> 完全磁盘访问权限」面板

@@ -17,15 +17,17 @@ pub enum SettingsModalEvent {
     AddExclude(String),
     RemoveExclude(String),
     RebuildIndex,
+    SetDefaultFileViewer(bool),
     Toast { message: String, is_error: bool },
     Close,
 }
 
-/// 独立 GPUI Entity：自研全局搜索引擎设置弹窗
+/// 独立 GPUI Entity：自研全局搜索引擎与系统集成设置弹窗
 pub struct SettingsModal {
     config: Arc<RwLock<AppConfig>>,
     index: Arc<GlobalIndex>,
     theme_mode: ThemeMode,
+    is_default_viewer: bool,
     add_root_input: Entity<TextInput>,
     add_exclude_input: Entity<TextInput>,
     _subscriptions: Vec<Subscription>,
@@ -91,6 +93,7 @@ impl SettingsModal {
             config,
             index,
             theme_mode,
+            is_default_viewer: false,
             add_root_input,
             add_exclude_input,
             _subscriptions: subscriptions,
@@ -99,6 +102,10 @@ impl SettingsModal {
 
     pub fn set_theme_mode(&mut self, mode: ThemeMode) {
         self.theme_mode = mode;
+    }
+
+    pub fn set_default_viewer(&mut self, enabled: bool) {
+        self.is_default_viewer = enabled;
     }
 
     pub fn has_focused_input(&self, window: &Window, cx: &App) -> bool {
@@ -245,6 +252,73 @@ impl Render for SettingsModal {
                                     .border_color(colors.border)
                                     .child(self.add_exclude_input.clone()),
                             ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(colors.border)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(colors.text_primary)
+                                            .child(if self.is_default_viewer {
+                                                "系统默认文件管理器：Reveal"
+                                            } else {
+                                                "系统默认文件管理器：系统访达"
+                                            }),
+                                    )
+                                    .child(
+                                        div().text_color(colors.text_muted).child(
+                                            "接管其他 App 的打开文件夹与「在访达中显示」（建议先安装到 /Applications）",
+                                        ),
+                                    ),
+                            )
+                            .child({
+                                let target_enable = !self.is_default_viewer;
+                                div()
+                                    .id("toggle-default-viewer-btn")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_full()
+                                    .whitespace_nowrap()
+                                    .border_1()
+                                    .when(target_enable, |d| {
+                                        d.bg(colors.control_bg)
+                                            .border_color(colors.glass_border_strong)
+                                            .text_color(colors.text_primary)
+                                            .hover(|s| s.bg(colors.control_hover_bg))
+                                    })
+                                    .when(!target_enable, |d| {
+                                        d.bg(colors.control_bg)
+                                            .border_color(colors.border)
+                                            .text_color(colors.danger)
+                                            .hover(|s| s.bg(colors.control_hover_bg))
+                                    })
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |_, _, _, cx| {
+                                            cx.emit(SettingsModalEvent::SetDefaultFileViewer(
+                                                target_enable,
+                                            ));
+                                        }),
+                                    )
+                                    .child(if target_enable {
+                                        "设为默认"
+                                    } else {
+                                        "恢复访达"
+                                    })
+                            }),
                     )
                     .child(
                         div()

@@ -546,6 +546,9 @@ impl WorkspaceView {
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
                                     this.show_settings = !this.show_settings;
+                                    if this.show_settings {
+                                        this.refresh_default_viewer_async(cx);
+                                    }
                                     window.focus(&this.focus_handle, cx);
                                     cx.notify();
                                 }),

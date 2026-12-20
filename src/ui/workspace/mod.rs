@@ -13,7 +13,8 @@ use self::search::SearchState;
 use crate::config::{AppConfig, BookmarkStore, SessionState, ThemeMode, WindowSession};
 use crate::fs::{ConflictPrompt, DirWatcher, TransferEngine, TransferOp, TransferProgress};
 use crate::macos::{
-    FileClipboard, IconCache, QuickLookController, VolumeInfo, list_mounted_volumes,
+    FileClipboard, IconCache, QuickLookController, VolumeInfo, is_default_file_viewer,
+    list_mounted_volumes, set_default_file_viewer,
 };
 use crate::model::{FileEntry, SearchScope, TabBarModel, TabId, ViewMode};
 use crate::search::{GlobalIndex, IndexStatus};
@@ -209,9 +210,9 @@ fn persist_all_sessions(map: &HashMap<u64, WindowSession>) -> anyhow::Result<()>
 }
 
 impl WorkspaceView {
-    pub fn open_window(services: AppServices, restored: Option<WindowSession>, cx: &mut App) {
+    fn default_window_options(cx: &mut App) -> WindowOptions {
         let bounds = gpui::Bounds::centered(None, size(px(1160.0), px(740.0)), cx);
-        let options = WindowOptions {
+        WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(860.0), px(540.0))),
             window_background: WindowBackgroundAppearance::Blurred,
@@ -221,12 +222,50 @@ impl WorkspaceView {
                 traffic_light_position: Some(point(px(14.0), px(15.0))),
             }),
             ..Default::default()
-        };
+        }
+    }
 
+    pub fn open_window(services: AppServices, restored: Option<WindowSession>, cx: &mut App) {
+        let options = Self::default_window_options(cx);
         cx.open_window(options, |window, cx| {
             cx.new(|cx| WorkspaceView::new(services, restored, window, cx))
         })
         .detach();
+    }
+
+    /// 响应系统外部唤起（`application:openURLs:` / CLI 路径）：复用活动窗口或新建窗口打开目标路径并置前
+    pub fn open_external_in_app(services: AppServices, paths: Vec<PathBuf>, cx: &mut App) {
+        let valid: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+        if valid.is_empty() {
+            return;
+        }
+        let target = cx
+            .active_window()
+            .and_then(|w| w.downcast::<WorkspaceView>())
+            .or_else(|| {
+                cx.windows()
+                    .into_iter()
+                    .rev()
+                    .find_map(|w| w.downcast::<WorkspaceView>())
+            });
+        if let Some(handle) = target {
+            let _ = handle.update(cx, |view, window, cx| {
+                view.open_external_paths(&valid, window, cx);
+                window.activate_window();
+            });
+        } else {
+            let restored = SessionState::load().windows.into_iter().next();
+            let options = Self::default_window_options(cx);
+            cx.open_window(options, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = WorkspaceView::new(services, restored, window, cx);
+                    view.open_external_paths(&valid, window, cx);
+                    view
+                })
+            })
+            .detach();
+        }
+        cx.activate(true);
     }
 
     pub fn new(
@@ -391,6 +430,37 @@ impl WorkspaceView {
                     this.services.index.spawn_background_rebuild();
                     this.show_toast("已触发后台全量重建索引", false, cx);
                 }
+                SettingsModalEvent::SetDefaultFileViewer(enable) => {
+                    let enable = *enable;
+                    cx.spawn(async move |this, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                set_default_file_viewer(enable)?;
+                                Ok::<bool, anyhow::Error>(is_default_file_viewer())
+                            })
+                            .await;
+                        let _ = this.update(cx, |this, cx| match res {
+                            Ok(active) => {
+                                this.settings_modal
+                                    .update(cx, |m, _| m.set_default_viewer(active));
+                                let ok = active == enable;
+                                let msg = if !ok {
+                                    "系统默认设置未生效，请先将 Reveal.app 安装到 /Applications 后重试"
+                                } else if active {
+                                    "已将 Reveal 设为默认文件管理器（已运行的其他 App 需重启生效）"
+                                } else {
+                                    "已恢复系统访达为默认文件管理器"
+                                };
+                                this.show_toast(msg, !ok, cx);
+                            }
+                            Err(err) => {
+                                this.show_toast(err.to_string(), true, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
                 SettingsModalEvent::Toast { message, is_error } => {
                     this.show_toast(message.clone(), *is_error, cx);
                 }
@@ -504,6 +574,21 @@ impl WorkspaceView {
         let _ = view.save_session();
         view.start_background_pump(cx);
         view
+    }
+
+    pub(super) fn refresh_default_viewer_async(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let active = cx
+                .background_executor()
+                .spawn(async move { is_default_file_viewer() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.settings_modal
+                    .update(cx, |m, _| m.set_default_viewer(active));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
