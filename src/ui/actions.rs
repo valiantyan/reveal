@@ -69,7 +69,11 @@ actions!(
 );
 
 pub fn register_keybindings(cx: &mut App) {
-    cx.bind_keys([
+    cx.bind_keys(keybindings());
+}
+
+fn keybindings() -> Vec<KeyBinding> {
+    vec![
         // TextInput 上下文快捷键
         KeyBinding::new("backspace", InputBackspace, Some("TextInput")),
         KeyBinding::new("delete", InputDelete, Some("TextInput")),
@@ -91,7 +95,11 @@ pub fn register_keybindings(cx: &mut App) {
         // 主文件浏览区快捷键（仅在非输入框聚焦时生效，避免拦截空格与 ⌘⌫ 等文本输入）
         KeyBinding::new("enter", OpenSelected, Some("Workspace && !TextInput")),
         KeyBinding::new("f2", RenameSelected, Some("Workspace && !TextInput")),
-        KeyBinding::new("shift-enter", RenameSelected, Some("Workspace && !TextInput")),
+        KeyBinding::new(
+            "shift-enter",
+            RenameSelected,
+            Some("Workspace && !TextInput"),
+        ),
         KeyBinding::new("space", QuickLook, Some("Workspace && !TextInput")),
         KeyBinding::new("backspace", GoUp, Some("Workspace && !TextInput")),
         KeyBinding::new("cmd-[", GoBack, Some("Workspace && !TextInput")),
@@ -105,7 +113,11 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-x", CutFiles, Some("Workspace && !TextInput")),
         KeyBinding::new("cmd-v", PasteFiles, Some("Workspace && !TextInput")),
         KeyBinding::new("cmd-alt-v", MovePasteFiles, Some("Workspace && !TextInput")),
-        KeyBinding::new("cmd-backspace", TrashSelected, Some("Workspace && !TextInput")),
+        KeyBinding::new(
+            "cmd-backspace",
+            TrashSelected,
+            Some("Workspace && !TextInput"),
+        ),
         KeyBinding::new(
             "cmd-alt-backspace",
             PermanentDeleteSelected,
@@ -140,8 +152,41 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-alt-b", OpenBookmarks, Some("!ModalOpen")),
         KeyBinding::new("cmd-d", ToggleBookmarkCurrent, Some("!ModalOpen")),
         KeyBinding::new("cmd-alt-s", OpenSessions, Some("!ModalOpen")),
+        // macOS GPUI 会将非字母键的 Shift 组合规范化为移位字符（⌘⇧. -> cmd->），同时保留 cmd-shift-. 兼容其他布局
+        KeyBinding::new("cmd->", ToggleHidden, Some("!ModalOpen")),
         KeyBinding::new("cmd-shift-.", ToggleHidden, Some("!ModalOpen")),
         KeyBinding::new("cmd-shift-v", ToggleViewMode, Some("!ModalOpen")),
         KeyBinding::new("cmd-enter", PinSearchAsTab, Some("!ModalOpen")),
-    ]);
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{KeyContext, Keymap, Keystroke};
+    use std::any::TypeId;
+
+    #[test]
+    fn toggle_hidden_binds_both_macos_shifted_period_forms_outside_modals() {
+        let keymap = Keymap::new(keybindings());
+        let workspace = [KeyContext::parse("Workspace").unwrap()];
+        let modal = [KeyContext::parse("ModalOpen").unwrap()];
+
+        for raw in ["cmd->", "cmd-shift-."] {
+            let stroke = Keystroke::parse(raw).unwrap();
+            let (matched, _) = keymap.bindings_for_input(std::slice::from_ref(&stroke), &workspace);
+            assert!(
+                matched
+                    .iter()
+                    .any(|b| b.action().type_id() == TypeId::of::<ToggleHidden>()),
+                "{raw} should resolve to ToggleHidden in Workspace"
+            );
+            let (modal_matched, _) =
+                keymap.bindings_for_input(std::slice::from_ref(&stroke), &modal);
+            assert!(
+                modal_matched.is_empty(),
+                "{raw} must not trigger ToggleHidden while ModalOpen"
+            );
+        }
+    }
 }

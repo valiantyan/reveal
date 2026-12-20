@@ -278,7 +278,12 @@ impl TabBarModel {
             .unwrap_or(0)
     }
 
-    pub fn open_directory_tab(&mut self, path: PathBuf, view_mode: ViewMode, activate: bool) -> TabId {
+    pub fn open_directory_tab(
+        &mut self,
+        path: PathBuf,
+        view_mode: ViewMode,
+        activate: bool,
+    ) -> TabId {
         let id = self.next_id;
         self.next_id += 1;
         let tab = TabState::new_directory(id, path, view_mode);
@@ -305,7 +310,11 @@ impl TabBarModel {
     }
 
     /// 打开或激活内置「收藏夹书签页」（避免重复打开多个书签管理标签）
-    pub fn open_or_activate_bookmarks(&mut self, fallback_dir: PathBuf, view_mode: ViewMode) -> TabId {
+    pub fn open_or_activate_bookmarks(
+        &mut self,
+        fallback_dir: PathBuf,
+        view_mode: ViewMode,
+    ) -> TabId {
         if let Some(existing) = self.tabs.iter().find(|t| t.is_bookmarks_tab()) {
             let id = existing.id;
             self.active_id = id;
@@ -323,7 +332,11 @@ impl TabBarModel {
     }
 
     /// 打开或激活内置「会话记录管理页」
-    pub fn open_or_activate_sessions(&mut self, fallback_dir: PathBuf, view_mode: ViewMode) -> TabId {
+    pub fn open_or_activate_sessions(
+        &mut self,
+        fallback_dir: PathBuf,
+        view_mode: ViewMode,
+    ) -> TabId {
         if let Some(existing) = self.tabs.iter().find(|t| t.is_sessions_tab()) {
             let id = existing.id;
             self.active_id = id;
@@ -468,7 +481,11 @@ impl TabBarModel {
             return;
         }
         let tab = self.tabs.remove(from_idx);
-        let insert_idx = self.tabs.iter().position(|t| t.id == to_id).unwrap_or(self.tabs.len());
+        let insert_idx = self
+            .tabs
+            .iter()
+            .position(|t| t.id == to_id)
+            .unwrap_or(self.tabs.len());
         let final_idx = if from_idx < to_idx {
             (insert_idx + 1).min(self.tabs.len())
         } else {
@@ -579,7 +596,10 @@ mod tests {
         assert!(!bar.active().can_go_back());
         assert_eq!(bar.active().history.len(), 1);
         assert!(bar.update_tab_path(t1, PathBuf::from("/etc")));
-        assert_eq!(bar.tabs.iter().find(|t| t.id == t1).unwrap().current_dir(), &PathBuf::from("/etc"));
+        assert_eq!(
+            bar.tabs.iter().find(|t| t.id == t1).unwrap().current_dir(),
+            &PathBuf::from("/etc")
+        );
         // 不能把普通标签跨组移到固定标签位置
         assert!(!bar.move_tab_by_offset(reopened, -1));
     }

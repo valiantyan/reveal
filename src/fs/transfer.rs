@@ -666,7 +666,12 @@ mod tests {
         let missing_src = dir.path().join("important.txt");
         std::fs::write(&missing_src, "temp").unwrap();
         let dst_target = real_dir.join("important.txt");
-        let _ = engine.submit(1, TransferOp::Copy, vec![missing_src.clone()], real_dir.clone());
+        let _ = engine.submit(
+            1,
+            TransferOp::Copy,
+            vec![missing_src.clone()],
+            real_dir.clone(),
+        );
         loop {
             match rx.recv().unwrap() {
                 TransferEvent::Conflict(prompt) => {

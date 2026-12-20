@@ -64,11 +64,7 @@ impl ThemeColors {
                 WindowAppearance::Dark | WindowAppearance::VibrantDark
             ),
         };
-        if dark {
-            Self::dark()
-        } else {
-            Self::light()
-        }
+        if dark { Self::dark() } else { Self::light() }
     }
 
     /// 液态玻璃激活态胶囊渐变（带镜面顶部高光感）
