@@ -158,6 +158,9 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.search.scope = scope;
+        if scope == SearchScope::Global {
+            self.services.index.prewarm_async();
+        }
         let handle = self.search_input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
         self.search_input.update(cx, |i, cx| i.select_all_text(cx));

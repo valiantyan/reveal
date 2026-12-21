@@ -4034,6 +4034,7 @@ dependencies = [
  "chrono",
  "crossbeam-channel",
  "dirs",
+ "flate2",
  "gpui",
  "gpui_platform",
  "image",
