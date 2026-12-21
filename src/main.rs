@@ -86,8 +86,10 @@ fn main() {
         register_keybindings(cx);
 
         let quitting_flag = Arc::clone(&services.app_quitting);
+        let index_on_quit = Arc::clone(&services.index);
         cx.on_app_quit(move |_| {
             quitting_flag.store(true, Ordering::SeqCst);
+            index_on_quit.flush_if_dirty();
             async {}
         })
         .detach();

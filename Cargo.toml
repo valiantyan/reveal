@@ -1,6 +1,6 @@
 [package]
 name = "reveal"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2024"
 description = "基于 Rust 和 GPUI 构建的 macOS 原生浏览器标签式文件管理器"
 
@@ -20,6 +20,7 @@ anyhow = "1"
 parking_lot = "0.12"
 crossbeam-channel = "0.5"
 smallvec = "1"
+flate2 = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

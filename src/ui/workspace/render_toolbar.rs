@@ -318,6 +318,9 @@ impl WorkspaceView {
                                         SearchScope::Global => SearchScope::Folder,
                                         SearchScope::Folder => SearchScope::Global,
                                     };
+                                    if this.search.scope == SearchScope::Global {
+                                        this.services.index.prewarm_async();
+                                    }
                                     if let TabKind::Search(pinned) =
                                         &mut this.tab_bar.active_mut().kind
                                     {

@@ -9,7 +9,7 @@
 | 入口装配 | `src/main.rs` | 加载配置/书签/会话、启动 `GlobalIndex`、构造 `AppServices`、注册全局菜单与快捷键、打开主窗口 | `config`, `fs`, `macos`, `search`, `ui` |
 | 交互视图 | `src/ui/` | GPUI 窗口、独立页面/弹窗 Entity、主壳层子模块、公共原语、主题与快捷键分发 | `config`, `fs`, `macos`, `model`, `search` |
 | 配置与持久化 | `src/config/` | `app_config`、`session`、`bookmarks`、`path`、`io` 原子落盘与 `.bak` 兜底恢复 | `model` |
-| 搜索引擎 | `src/search/` | `RVL2` 连续竞技场全局内存索引、`FSEvents` 增量同步、多核模糊匹配与当前目录穿透搜索 | `model` |
+| 搜索引擎 | `src/search/` | `RVL3` 目录树+去重名称池压缩索引、按需预热与闲置释放、`FSEvents` 增量同步、多核模糊匹配与当前目录穿透搜索 | `model` |
 | 文件系统 | `src/fs/` | 目录枚举、重命名、新建文件夹、移入废纸篓、后台异步传输队列（冲突/取消/回滚）与目录变更监听 | `model` |
 | macOS 原生桥接 | `src/macos/` | `NSWorkspace` 图标/打开、SF Symbol 渲染缓存、`NSPasteboard` 跨应用剪贴板、`qlmanage` Quick Look、TCC 跳转 | `model`（及 `gpui::RenderImage`） |
 | 领域模型 | `src/model/` | `FileEntry`、排序规约、`TabBarModel` / `TabState` / `TabKind` 等纯 Rust 状态与格式化工具 | 无内部模块依赖 |
@@ -60,4 +60,4 @@
 | `~/Library/Application Support/Reveal/config.json` | JSON | `tmp -> fsync -> .bak -> rename` | 索引根目录、排除规则、主题、侧边栏/书签栏显示状态 |
 | `~/Library/Application Support/Reveal/session.json` | JSON | `tmp -> fsync -> .bak -> rename` | 多窗口标签页、固定状态、当前活动页与视图模式 |
 | `~/Library/Application Support/Reveal/bookmarks.json` | JSON | `tmp -> fsync -> .bak -> rename` | 收藏夹书签条目、分组、排序与是否显示在书签栏 |
-| `~/Library/Caches/Reveal/index.bin` | `RVL2` 二进制 | 临时文件原子替换 | 全局内存索引冷启动快照（新鲜快照跳过冷启重扫） |
+| `~/Library/Caches/Reveal/index.bin` | `RVL3` 列式 deflate 二进制 | 临时文件原子替换 | 全局索引压缩快照（冷启动仅读 20B 头不驻留内存，搜索按需预热、闲置 3 分钟自动释放） |

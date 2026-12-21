@@ -4028,12 +4028,13 @@ dependencies = [
 
 [[package]]
 name = "reveal"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "chrono",
  "crossbeam-channel",
  "dirs",
+ "flate2",
  "gpui",
  "gpui_platform",
  "image",
