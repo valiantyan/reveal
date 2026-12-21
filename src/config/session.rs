@@ -30,11 +30,34 @@ pub struct PersistedTab {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistedWindowMode {
+    #[default]
+    Windowed,
+    Maximized,
+    Fullscreen,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersistedWindowBounds {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub mode: PersistedWindowMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_uuid: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowSession {
     pub tabs: Vec<PersistedTab>,
     #[serde(default)]
     pub active_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<PersistedWindowBounds>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,7 +109,13 @@ impl WindowSession {
                 })
                 .collect(),
             active_index,
+            bounds: None,
         }
+    }
+
+    pub fn with_bounds(mut self, bounds: Option<PersistedWindowBounds>) -> Self {
+        self.bounds = bounds;
+        self
     }
 
     pub fn into_tab_states(self) -> Vec<TabState> {
@@ -201,8 +230,18 @@ mod tests {
         let sub_dir = existing_dir.join("sub");
         assert!(t1.navigate(sub_dir.clone()));
         let t2 = TabState::new_bookmarks(2, existing_dir.clone(), ViewMode::List);
+        let saved_bounds = PersistedWindowBounds {
+            x: 120.0,
+            y: 80.0,
+            width: 1440.0,
+            height: 900.0,
+            mode: PersistedWindowMode::Fullscreen,
+            display_uuid: Some("display-uuid-1".to_string()),
+        };
         let session = SessionState {
-            windows: vec![WindowSession::from_tabs(&[t1, t2], 0)],
+            windows: vec![
+                WindowSession::from_tabs(&[t1, t2], 0).with_bounds(Some(saved_bounds.clone())),
+            ],
             ..Default::default()
         };
         session.save_to(&ses_file).unwrap();
@@ -214,6 +253,7 @@ mod tests {
 
         let loaded_ses = SessionState::load_from(&ses_file);
         assert_eq!(loaded_ses.windows.len(), 1);
+        assert_eq!(loaded_ses.windows[0].bounds, Some(saved_bounds));
         let restored = loaded_ses.windows[0].clone().into_tab_states();
         assert_eq!(restored.len(), 2);
         assert!(restored[0].is_pinned_directory());
@@ -273,7 +313,7 @@ mod tests {
         fs::write(&ses_file, "{ invalid").unwrap();
         assert!(SessionState::load_strict_from(&ses_file).is_err());
 
-        // 旧版 v1 session.json（无 path，仅 kind）
+        // 旧版 v1 session.json（无 path、无 bounds，仅 kind）
         let legacy = r#"{
             "windows": [{
                 "active_index": 0,
@@ -284,8 +324,33 @@ mod tests {
         }"#;
         fs::write(&ses_file, legacy).unwrap();
         let loaded_legacy = SessionState::load_from(&ses_file);
+        assert_eq!(loaded_legacy.windows[0].bounds, None);
         let legacy_tabs = loaded_legacy.windows[0].clone().into_tab_states();
         assert_eq!(legacy_tabs.len(), 1);
         assert_eq!(legacy_tabs[0].current_dir(), &PathBuf::from("/var"));
+
+        // 手工编写的精简 bounds（省略 mode 与 display_uuid 时默认 Windowed + None）
+        let minimal_bounds = r#"{
+            "windows": [{
+                "active_index": 0,
+                "bounds": { "x": 40, "y": 50, "width": 1280, "height": 800 },
+                "tabs": [
+                    { "path": "/tmp" }
+                ]
+            }]
+        }"#;
+        fs::write(&ses_file, minimal_bounds).unwrap();
+        let loaded_min = SessionState::load_strict_from(&ses_file).unwrap();
+        assert_eq!(
+            loaded_min.windows[0].bounds,
+            Some(PersistedWindowBounds {
+                x: 40.0,
+                y: 50.0,
+                width: 1280.0,
+                height: 800.0,
+                mode: PersistedWindowMode::Windowed,
+                display_uuid: None,
+            })
+        );
     }
 }

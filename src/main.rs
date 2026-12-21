@@ -85,11 +85,11 @@ fn main() {
     app.run(move |cx: &mut App| {
         register_keybindings(cx);
 
-        let quitting_flag = Arc::clone(&services.app_quitting);
-        let index_on_quit = Arc::clone(&services.index);
+        let services_on_quit = services.clone();
         cx.on_app_quit(move |_| {
-            quitting_flag.store(true, Ordering::SeqCst);
-            index_on_quit.flush_if_dirty();
+            services_on_quit.app_quitting.store(true, Ordering::SeqCst);
+            WorkspaceView::flush_sessions(&services_on_quit);
+            services_on_quit.index.flush_if_dirty();
             async {}
         })
         .detach();

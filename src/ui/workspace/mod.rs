@@ -9,8 +9,14 @@ mod render_toolbar;
 mod search;
 mod selection;
 
+use self::background::{
+    MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, capture_window_bounds, resolve_window_bounds,
+};
 use self::search::SearchState;
-use crate::config::{AppConfig, BookmarkStore, SessionState, ThemeMode, WindowSession};
+use crate::config::{
+    AppConfig, BookmarkStore, PersistedWindowBounds, PersistedWindowMode, SessionState, ThemeMode,
+    WindowSession,
+};
 use crate::fs::{ConflictPrompt, DirWatcher, TransferEngine, TransferOp, TransferProgress};
 use crate::macos::{
     FileClipboard, IconCache, QuickLookController, VolumeInfo, is_default_file_viewer,
@@ -27,8 +33,8 @@ use crate::ui::theme::ThemeColors;
 use gpui::{
     App, Context, Entity, ExternalPaths, FocusHandle, Focusable, InteractiveElement, IntoElement,
     MouseButton, ParentElement, Pixels, Point, Render, SharedString, Styled, Subscription,
-    TitlebarOptions, UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowOptions, div, point, prelude::*, px, size,
+    TitlebarOptions, UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowOptions,
+    div, point, prelude::*, px, size,
 };
 use parking_lot::RwLock;
 use std::collections::{HashMap, VecDeque};
@@ -163,6 +169,8 @@ pub struct WorkspaceView {
     pub(crate) confirm_perm_delete: Option<Vec<PathBuf>>,
     toast: Option<(String, bool, Instant)>,
     index_status: IndexStatus,
+    pub(super) window_bounds: Option<PersistedWindowBounds>,
+    pub(super) bounds_save_gen: u64,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -177,9 +185,15 @@ impl Drop for WorkspaceView {
             return;
         }
         let mut sessions = self.services.window_sessions.write();
-        sessions.remove(&self.window_id);
-        if !sessions.is_empty() {
+        if sessions.len() == 1 && sessions.contains_key(&self.window_id) {
+            // 最后一个窗口关闭前落盘最新会话与窗口边界（防止刚拖拽完尚未触发防抖写入即关窗）
             let _ = persist_all_sessions(&sessions);
+            sessions.remove(&self.window_id);
+        } else {
+            sessions.remove(&self.window_id);
+            if !sessions.is_empty() {
+                let _ = persist_all_sessions(&sessions);
+            }
         }
     }
 }
@@ -210,11 +224,20 @@ fn persist_all_sessions(map: &HashMap<u64, WindowSession>) -> anyhow::Result<()>
 }
 
 impl WorkspaceView {
-    fn default_window_options(cx: &mut App) -> WindowOptions {
-        let bounds = gpui::Bounds::centered(None, size(px(1160.0), px(740.0)), cx);
+    /// 应用退出前强制落盘全部存活窗口的最新会话与窗口边界（保证刚缩放完立即 ⌘Q 不丢失）
+    pub fn flush_sessions(services: &AppServices) {
+        let sessions = services.window_sessions.write();
+        if !sessions.is_empty() {
+            let _ = persist_all_sessions(&sessions);
+        }
+    }
+
+    fn window_options_for_session(restored: Option<&WindowSession>, cx: &mut App) -> WindowOptions {
+        let (window_bounds, display_id) = resolve_window_bounds(restored, cx);
         WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(860.0), px(540.0))),
+            window_bounds: Some(window_bounds),
+            display_id,
+            window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
             window_background: WindowBackgroundAppearance::Blurred,
             titlebar: Some(TitlebarOptions {
                 title: Some("Reveal".into()),
@@ -226,7 +249,7 @@ impl WorkspaceView {
     }
 
     pub fn open_window(services: AppServices, restored: Option<WindowSession>, cx: &mut App) {
-        let options = Self::default_window_options(cx);
+        let options = Self::window_options_for_session(restored.as_ref(), cx);
         cx.open_window(options, |window, cx| {
             cx.new(|cx| WorkspaceView::new(services, restored, window, cx))
         })
@@ -255,7 +278,7 @@ impl WorkspaceView {
             });
         } else {
             let restored = SessionState::load().windows.into_iter().next();
-            let options = Self::default_window_options(cx);
+            let options = Self::window_options_for_session(restored.as_ref(), cx);
             cx.open_window(options, move |window, cx| {
                 cx.new(|cx| {
                     let mut view = WorkspaceView::new(services, restored, window, cx);
@@ -277,6 +300,7 @@ impl WorkspaceView {
         let window_id = services.next_window_id.fetch_add(1, Ordering::Relaxed);
         let cfg = services.config.read().clone();
         let default_dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        let restored_bounds = restored.as_ref().and_then(|s| s.bounds.clone());
         let tab_bar = restored
             .and_then(|s| {
                 let idx = s.active_index;
@@ -531,6 +555,17 @@ impl WorkspaceView {
             },
         ));
 
+        subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
+            this.on_window_bounds_changed(window, cx);
+        }));
+
+        let initial_bounds = match restored_bounds {
+            Some(rb) if rb.mode == PersistedWindowMode::Fullscreen && !window.is_fullscreen() => {
+                Some(rb)
+            }
+            rb => capture_window_bounds(window, cx, rb.as_ref()).or(rb),
+        };
+
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
@@ -568,6 +603,8 @@ impl WorkspaceView {
             conflict_apply_all: false,
             confirm_perm_delete: None,
             toast: None,
+            window_bounds: initial_bounds,
+            bounds_save_gen: 0,
             _subscriptions: subscriptions,
         };
 

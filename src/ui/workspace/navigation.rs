@@ -430,7 +430,8 @@ impl WorkspaceView {
                 self.sync_watched_dirs();
                 // 仅更新内存会话映射，绝不立刻回写覆盖用户刚手工编辑的磁盘文件
                 let snapshot =
-                    WindowSession::from_tabs(&self.tab_bar.tabs, self.tab_bar.active_index());
+                    WindowSession::from_tabs(&self.tab_bar.tabs, self.tab_bar.active_index())
+                        .with_bounds(self.window_bounds.clone());
                 self.services
                     .window_sessions
                     .write()
