@@ -5,6 +5,7 @@ use crate::ui::actions::{
     GoBack, GoForward, GoUp, OpenBookmarks, OpenSessions, ToggleBookmarkBar, ToggleHidden,
     ToggleSidebar, ToggleViewMode,
 };
+use crate::ui::components::{TOOLTIP_DELAY, icon_tooltip};
 use crate::ui::theme::ThemeColors;
 use gpui::{
     Context, Focusable, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled,
@@ -37,27 +38,33 @@ impl WorkspaceView {
                 .find_by_path(&current_dir)
                 .is_some();
 
-        let nav_btn =
-            |id: &'static str, symbol: &'static str, fallback: &'static str, enabled: bool| {
-                let tint = if enabled {
-                    colors.icon_primary_rgb
-                } else {
-                    colors.icon_muted_rgb
-                };
-                div()
-                    .id(id)
-                    .w(px(26.0))
-                    .h(px(26.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .when(!enabled, |d| d.opacity(0.42))
-                    .when(enabled, |d| {
-                        d.hover(|s| s.bg(colors.control_hover_bg)).cursor_pointer()
-                    })
-                    .child(self.render_sf_icon(symbol, tint, 13.0, fallback))
+        let nav_btn = |id: &'static str,
+                       symbol: &'static str,
+                       fallback: &'static str,
+                       enabled: bool,
+                       tip: &'static str,
+                       shortcut: &'static str| {
+            let tint = if enabled {
+                colors.icon_primary_rgb
+            } else {
+                colors.icon_muted_rgb
             };
+            div()
+                .id(id)
+                .w(px(32.0))
+                .h(px(32.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .when(!enabled, |d| d.opacity(0.42))
+                .when(enabled, |d| {
+                    d.hover(|s| s.bg(colors.control_hover_bg)).cursor_pointer()
+                })
+                .tooltip_show_delay(TOOLTIP_DELAY)
+                .tooltip(icon_tooltip(tip, Some(shortcut), colors))
+                .child(self.render_sf_icon(symbol, tint, 19.5, fallback))
+        };
 
         let scope_is_global = self.search.scope == SearchScope::Global;
         let (addr_sym, addr_tint) = if is_bookmarks_tab {
@@ -74,7 +81,7 @@ impl WorkspaceView {
             .flex()
             .items_center()
             .gap_2()
-            .h(px(44.0))
+            .h(px(50.0))
             .px_3()
             .pb_1()
             .child(
@@ -83,14 +90,26 @@ impl WorkspaceView {
                     .items_center()
                     .gap_0p5()
                     .px_1()
-                    .h(px(32.0))
+                    .h(px(38.0))
                     .rounded_full()
                     .bg(colors.control_bg)
                     .border_1()
                     .border_color(colors.glass_border)
                     .shadow(colors.pill_shadows())
                     .child(
-                        nav_btn("btn-sidebar", "sidebar.left", "◧", true).on_mouse_down(
+                        nav_btn(
+                            "btn-sidebar",
+                            "sidebar.left",
+                            "◧",
+                            true,
+                            if self.sidebar_visible {
+                                "隐藏侧边栏"
+                            } else {
+                                "显示侧边栏"
+                            },
+                            "⌘\\",
+                        )
+                        .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, w, cx| {
                                 this.on_toggle_sidebar(&ToggleSidebar, w, cx);
@@ -98,16 +117,18 @@ impl WorkspaceView {
                         ),
                     )
                     .child(
-                        nav_btn("btn-back", "chevron.left", "←", can_back).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, w, cx| this.on_go_back(&GoBack, w, cx)),
-                        ),
+                        nav_btn("btn-back", "chevron.left", "←", can_back, "后退", "⌘[")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, cx| this.on_go_back(&GoBack, w, cx)),
+                            ),
                     )
                     .child(
-                        nav_btn("btn-fwd", "chevron.right", "→", can_fwd).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, w, cx| this.on_go_forward(&GoForward, w, cx)),
-                        ),
+                        nav_btn("btn-fwd", "chevron.right", "→", can_fwd, "前进", "⌘]")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, cx| this.on_go_forward(&GoForward, w, cx)),
+                            ),
                     )
                     .child(
                         nav_btn(
@@ -115,6 +136,8 @@ impl WorkspaceView {
                             "chevron.up",
                             "↑",
                             is_dir_tab && current_dir.parent().is_some(),
+                            "上级目录",
+                            "⌫",
                         )
                         .on_mouse_down(
                             MouseButton::Left,
@@ -127,8 +150,8 @@ impl WorkspaceView {
                 div()
                     .id("address-bar")
                     .flex_1()
-                    .min_w(px(180.0))
-                    .h(px(32.0))
+                    .min_w(px(160.0))
+                    .h(px(38.0))
                     .pl_2p5()
                     .pr_1p5()
                     .flex()
@@ -147,7 +170,8 @@ impl WorkspaceView {
                         colors.glass_border
                     })
                     .shadow(colors.pill_shadows())
-                    .text_xs()
+                    .text_size(px(15.0))
+                    .line_height(px(20.0))
                     .cursor_text()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -161,7 +185,7 @@ impl WorkspaceView {
                             }
                         }),
                     )
-                    .child(self.render_sf_icon(addr_sym, addr_tint, 13.0, "/"))
+                    .child(self.render_sf_icon(addr_sym, addr_tint, 19.5, "/"))
                     .child(
                         div()
                             .flex_1()
@@ -173,14 +197,16 @@ impl WorkspaceView {
                     .child(
                         div()
                             .id("addr-copy-btn")
-                            .w(px(22.0))
-                            .h(px(22.0))
+                            .w(px(30.0))
+                            .h(px(30.0))
                             .flex()
                             .items_center()
                             .justify_center()
                             .rounded_full()
                             .hover(|s| s.bg(colors.control_hover_bg))
                             .cursor_pointer()
+                            .tooltip_show_delay(TOOLTIP_DELAY)
+                            .tooltip(icon_tooltip("复制当前路径", None, colors))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
@@ -194,7 +220,7 @@ impl WorkspaceView {
                             .child(self.render_sf_icon(
                                 "doc.on.doc",
                                 colors.icon_muted_rgb,
-                                11.5,
+                                17.5,
                                 "⧉",
                             )),
                     )
@@ -202,14 +228,24 @@ impl WorkspaceView {
                         d.child(
                             div()
                                 .id("addr-star-btn")
-                                .w(px(22.0))
-                                .h(px(22.0))
+                                .w(px(30.0))
+                                .h(px(30.0))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .rounded_full()
                                 .hover(|s| s.bg(colors.control_hover_bg))
                                 .cursor_pointer()
+                                .tooltip_show_delay(TOOLTIP_DELAY)
+                                .tooltip(icon_tooltip(
+                                    if is_bookmarked {
+                                        "取消收藏当前目录"
+                                    } else {
+                                        "收藏当前目录"
+                                    },
+                                    Some("⌘D"),
+                                    colors,
+                                ))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
@@ -224,7 +260,7 @@ impl WorkspaceView {
                                     } else {
                                         colors.icon_muted_rgb
                                     },
-                                    12.5,
+                                    19.0,
                                     if is_bookmarked { "★" } else { "☆" },
                                 )),
                         )
@@ -235,17 +271,18 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .w(px(268.0))
-                    .min_w(px(220.0))
-                    .h(px(32.0))
-                    .px_2()
+                    .w(px(290.0))
+                    .min_w(px(210.0))
+                    .h(px(38.0))
+                    .px_2p5()
                     .rounded_full()
                     .bg(colors.control_bg)
                     .border_1()
                     .border_color(colors.glass_border)
                     .shadow(colors.pill_shadows())
-                    .text_xs()
-                    .child(self.render_sf_icon("magnifyingglass", colors.icon_muted_rgb, 12.0, "?"))
+                    .text_size(px(15.0))
+                    .line_height(px(20.0))
+                    .child(self.render_sf_icon("magnifyingglass", colors.icon_muted_rgb, 18.0, "?"))
                     .child(
                         div()
                             .id("search-scope-pill")
@@ -264,6 +301,16 @@ impl WorkspaceView {
                             })
                             .cursor_pointer()
                             .whitespace_nowrap()
+                            .tooltip_show_delay(TOOLTIP_DELAY)
+                            .tooltip(icon_tooltip(
+                                if scope_is_global {
+                                    "切换为搜索当前目录"
+                                } else {
+                                    "切换为全局搜索"
+                                },
+                                Some(if scope_is_global { "⌘F" } else { "⌘⇧F" }),
+                                colors,
+                            ))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -294,6 +341,8 @@ impl WorkspaceView {
                     .child(
                         div()
                             .flex_1()
+                            .h_full()
+                            .min_w_0()
                             .overflow_hidden()
                             .child(self.search_input.clone()),
                     )
@@ -306,6 +355,8 @@ impl WorkspaceView {
                                 .text_color(colors.accent)
                                 .hover(|s| s.bg(colors.control_hover_bg))
                                 .cursor_pointer()
+                                .tooltip_show_delay(TOOLTIP_DELAY)
+                                .tooltip(icon_tooltip("将搜索结果固定为标签页", Some("⌘↵"), colors))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, window, cx| {
@@ -317,14 +368,16 @@ impl WorkspaceView {
                         .child(
                             div()
                                 .id("clear-search-btn")
-                                .w(px(18.0))
-                                .h(px(18.0))
+                                .w(px(26.0))
+                                .h(px(26.0))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .rounded_full()
                                 .hover(|s| s.bg(colors.control_hover_bg))
                                 .cursor_pointer()
+                                .tooltip_show_delay(TOOLTIP_DELAY)
+                                .tooltip(icon_tooltip("清空搜索", Some("Esc"), colors))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, window, cx| {
@@ -334,7 +387,7 @@ impl WorkspaceView {
                                 .child(self.render_sf_icon(
                                     "xmark.circle.fill",
                                     colors.icon_muted_rgb,
-                                    12.0,
+                                    18.0,
                                     "×",
                                 )),
                         )
@@ -346,13 +399,14 @@ impl WorkspaceView {
                     .items_center()
                     .gap_1()
                     .px_1()
-                    .h(px(32.0))
+                    .h(px(38.0))
                     .rounded_full()
                     .bg(colors.control_bg)
                     .border_1()
                     .border_color(colors.glass_border)
                     .shadow(colors.pill_shadows())
-                    .text_xs()
+                    .text_size(px(15.0))
+                    .line_height(px(20.0))
                     .child(
                         div()
                             .id("view-toggle")
@@ -360,7 +414,7 @@ impl WorkspaceView {
                             .items_center()
                             .gap_1()
                             .px_2p5()
-                            .h(px(24.0))
+                            .h(px(30.0))
                             .rounded_full()
                             .bg(colors.glass_pill_gradient())
                             .border_1()
@@ -368,6 +422,15 @@ impl WorkspaceView {
                             .text_color(colors.text_primary)
                             .hover(|s| s.bg(colors.control_hover_bg))
                             .cursor_pointer()
+                            .tooltip_show_delay(TOOLTIP_DELAY)
+                            .tooltip(icon_tooltip(
+                                match view_mode {
+                                    ViewMode::List => "切换为网格视图",
+                                    ViewMode::Grid => "切换为列表视图",
+                                },
+                                Some("⌘⇧V"),
+                                colors,
+                            ))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, w, cx| {
@@ -378,13 +441,13 @@ impl WorkspaceView {
                                 ViewMode::List => self.render_sf_icon(
                                     "list.bullet",
                                     colors.icon_primary_rgb,
-                                    12.0,
+                                    18.0,
                                     "≡",
                                 ),
                                 ViewMode::Grid => self.render_sf_icon(
                                     "square.grid.2x2",
                                     colors.icon_primary_rgb,
-                                    12.0,
+                                    18.0,
                                     "⊞",
                                 ),
                             })
@@ -396,14 +459,24 @@ impl WorkspaceView {
                     .child(
                         div()
                             .id("hidden-toggle")
-                            .w(px(26.0))
-                            .h(px(26.0))
+                            .w(px(32.0))
+                            .h(px(32.0))
                             .flex()
                             .items_center()
                             .justify_center()
                             .rounded_full()
                             .hover(|s| s.bg(colors.control_hover_bg))
                             .cursor_pointer()
+                            .tooltip_show_delay(TOOLTIP_DELAY)
+                            .tooltip(icon_tooltip(
+                                if self.show_hidden {
+                                    "隐藏隐藏文件"
+                                } else {
+                                    "显示隐藏文件"
+                                },
+                                Some("⌘⇧."),
+                                colors,
+                            ))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, w, cx| {
@@ -421,21 +494,31 @@ impl WorkspaceView {
                                 } else {
                                     colors.icon_muted_rgb
                                 },
-                                13.0,
+                                19.5,
                                 ".*",
                             )),
                     )
                     .child(
                         div()
                             .id("theme-toggle")
-                            .w(px(26.0))
-                            .h(px(26.0))
+                            .w(px(32.0))
+                            .h(px(32.0))
                             .flex()
                             .items_center()
                             .justify_center()
                             .rounded_full()
                             .hover(|s| s.bg(colors.control_hover_bg))
                             .cursor_pointer()
+                            .tooltip_show_delay(TOOLTIP_DELAY)
+                            .tooltip(icon_tooltip(
+                                match self.theme_mode {
+                                    ThemeMode::System => "主题：跟随系统（点击切深色）",
+                                    ThemeMode::Dark => "主题：深色（点击切浅色）",
+                                    ThemeMode::Light => "主题：浅色（点击跟随系统）",
+                                },
+                                None,
+                                colors,
+                            ))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -456,22 +539,22 @@ impl WorkspaceView {
                                 ThemeMode::System => self.render_sf_icon(
                                     "circle.lefthalf.filled",
                                     colors.icon_primary_rgb,
-                                    13.0,
+                                    19.5,
                                     "◐",
                                 ),
                                 ThemeMode::Dark => {
-                                    self.render_sf_icon("moon.fill", colors.accent_rgb, 13.0, "☾")
+                                    self.render_sf_icon("moon.fill", colors.accent_rgb, 19.5, "☾")
                                 }
                                 ThemeMode::Light => {
-                                    self.render_sf_icon("sun.max.fill", 0xf59e0b, 13.0, "☀")
+                                    self.render_sf_icon("sun.max.fill", 0xf59e0b, 19.5, "☀")
                                 }
                             }),
                     )
                     .child(
                         div()
                             .id("bookmarks-page-btn")
-                            .w(px(26.0))
-                            .h(px(26.0))
+                            .w(px(32.0))
+                            .h(px(32.0))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -479,6 +562,12 @@ impl WorkspaceView {
                             .when(is_bookmarks_tab, |d| d.bg(colors.control_hover_bg))
                             .hover(|s| s.bg(colors.control_hover_bg))
                             .cursor_pointer()
+                            .tooltip_show_delay(TOOLTIP_DELAY)
+                            .tooltip(icon_tooltip(
+                                "收藏夹（右键显隐书签栏）",
+                                Some("⌘⌥B"),
+                                colors,
+                            ))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, w, cx| {
@@ -498,15 +587,15 @@ impl WorkspaceView {
                                 } else {
                                     colors.icon_muted_rgb
                                 },
-                                13.0,
+                                19.5,
                                 "★",
                             )),
                     )
                     .child(
                         div()
                             .id("sessions-page-btn")
-                            .w(px(26.0))
-                            .h(px(26.0))
+                            .w(px(32.0))
+                            .h(px(32.0))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -514,6 +603,8 @@ impl WorkspaceView {
                             .when(is_sessions_tab, |d| d.bg(colors.control_hover_bg))
                             .hover(|s| s.bg(colors.control_hover_bg))
                             .cursor_pointer()
+                            .tooltip_show_delay(TOOLTIP_DELAY)
+                            .tooltip(icon_tooltip("会话与标签记录", Some("⌘⌥S"), colors))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, w, cx| {
@@ -527,21 +618,23 @@ impl WorkspaceView {
                                 } else {
                                     colors.icon_muted_rgb
                                 },
-                                13.0,
+                                19.5,
                                 "↺",
                             )),
                     )
                     .child(
                         div()
                             .id("settings-btn")
-                            .w(px(26.0))
-                            .h(px(26.0))
+                            .w(px(32.0))
+                            .h(px(32.0))
                             .flex()
                             .items_center()
                             .justify_center()
                             .rounded_full()
                             .hover(|s| s.bg(colors.control_hover_bg))
                             .cursor_pointer()
+                            .tooltip_show_delay(TOOLTIP_DELAY)
+                            .tooltip(icon_tooltip("设置", None, colors))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
@@ -556,7 +649,7 @@ impl WorkspaceView {
                             .child(self.render_sf_icon(
                                 "gearshape",
                                 colors.icon_muted_rgb,
-                                13.0,
+                                19.5,
                                 "⚙",
                             )),
                     ),
