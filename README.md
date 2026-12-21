@@ -8,7 +8,7 @@
 
 基于 Rust 2024 + GPUI 0.3 · 浏览器式多标签与固定目录沙箱 · 零 Spotlight 毫秒级自研搜索 · Liquid Glass
 
-[下载最新安装包（Releases）](https://github.com/valiantyan/reveal/releases/latest) · [更新日志（CHANGELOG）](CHANGELOG.md)
+[下载最新安装包（Releases）](https://github.com/valiantyan/reveal/releases/latest) · [更新日志（CHANGELOG）](CHANGELOG.md) · [MIT License](LICENSE)
 
 </div>
 
@@ -178,3 +178,9 @@ open target/release/Reveal.app
 ```
 
 > **关于废纸篓完全磁盘访问权限持久化**：`scripts/bundle_macos.sh` 会在打包时自动执行 `codesign` 绑定 `Info.plist` 与 `com.valiantyan.reveal`。若希望本地多次重编后无需在「完全磁盘访问权限」重新勾选，可在「钥匙串访问 → 证书助理 → 创建证书」创建名为 `Reveal Local Dev` 的本地代码签名证书（或通过 `REVEAL_SIGN_IDENTITY` 指定），打包脚本会自动优先使用该证书签名。
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源：允许自由使用、复制、修改、合并、发布、分发与商用，仅需保留原作者版权与本许可声明。
