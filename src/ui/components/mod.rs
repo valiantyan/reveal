@@ -2,9 +2,12 @@ use crate::macos::IconCache;
 use crate::ui::text_input::TextInput;
 use crate::ui::theme::ThemeColors;
 use gpui::{
-    AnyElement, App, ElementId, Entity, Hsla, Pixels, SharedString, Stateful, div, img, prelude::*,
-    px, rgb,
+    AnyElement, AnyView, App, Context, ElementId, Entity, Hsla, Pixels, Render, SharedString,
+    Stateful, Window, div, img, prelude::*, px, rgb,
 };
+use std::time::Duration;
+
+pub(crate) const TOOLTIP_DELAY: Duration = Duration::from_millis(250);
 
 pub(crate) fn pill_btn(
     id: impl Into<ElementId>,
@@ -118,5 +121,59 @@ pub(crate) fn sync_input_colors(inputs: &[&Entity<TextInput>], colors: ThemeColo
                 colors.accent,
             );
         });
+    }
+}
+
+struct TooltipPill {
+    label: SharedString,
+    shortcut: Option<SharedString>,
+    colors: ThemeColors,
+}
+
+impl Render for TooltipPill {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().pt(px(14.0)).px_1().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_2p5()
+                .py_1()
+                .rounded_full()
+                .bg(self.colors.surface_bg)
+                .border_1()
+                .border_color(self.colors.glass_border_strong)
+                .shadow(self.colors.pill_shadows())
+                .text_size(px(13.0))
+                .line_height(px(18.0))
+                .whitespace_nowrap()
+                .child(
+                    div()
+                        .text_color(self.colors.text_primary)
+                        .child(self.label.clone()),
+                )
+                .when_some(self.shortcut.clone(), |d, key| {
+                    d.child(div().text_color(self.colors.text_muted).child(key))
+                }),
+        )
+    }
+}
+
+pub(crate) fn icon_tooltip(
+    label: impl Into<SharedString>,
+    shortcut: Option<&'static str>,
+    colors: ThemeColors,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let label = label.into();
+    let shortcut = shortcut.map(SharedString::from);
+    move |_window, cx| {
+        let label = label.clone();
+        let shortcut = shortcut.clone();
+        cx.new(move |_| TooltipPill {
+            label,
+            shortcut,
+            colors,
+        })
+        .into()
     }
 }

@@ -2,11 +2,11 @@ use super::{ContextMenuState, DragPreview, DraggedFiles, DraggedTab, WorkspaceVi
 use crate::fs::TransferOp;
 use crate::search::IndexStatus;
 use crate::ui::actions::{NewTab, OpenBookmarks, ReopenTab};
-use crate::ui::components::sf_icon;
+use crate::ui::components::{TOOLTIP_DELAY, icon_tooltip, sf_icon};
 use crate::ui::theme::ThemeColors;
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, SharedString, Styled, div, prelude::*, px,
+    AnyElement, BoxShadow, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, SharedString, Styled, div, point, prelude::*, px,
 };
 use std::path::{Path, PathBuf};
 
@@ -97,16 +97,23 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .h(px(28.0))
+                    .h(px(34.0))
                     .px_2p5()
-                    .when(is_pinned, |d| d.max_w(px(148.0)))
-                    .when(!is_pinned, |d| d.min_w(px(126.0)).max_w(px(210.0)))
+                    .when(is_pinned, |d| d.max_w(px(176.0)))
+                    .when(!is_pinned, |d| d.min_w(px(156.0)).max_w(px(248.0)))
                     .rounded_full()
                     .when(is_active, |d| {
+                        // 紧凑投影避免在横向滚动容器内被裁切出矩形边缘
                         d.bg(colors.glass_pill_gradient())
                             .border_1()
                             .border_color(colors.glass_border_strong)
-                            .shadow(colors.pill_shadows())
+                            .shadow(vec![BoxShadow {
+                                color: colors.shadow_color,
+                                offset: point(px(0.0), px(1.0)),
+                                blur_radius: px(4.0),
+                                spread_radius: px(0.0),
+                                inset: false,
+                            }])
                     })
                     .when(!is_active, |d| {
                         d.bg(gpui::transparent_black())
@@ -116,7 +123,8 @@ impl WorkspaceView {
                                 s.bg(colors.control_bg).border_color(colors.glass_border)
                             })
                     })
-                    .text_xs()
+                    .text_size(px(15.0))
+                    .line_height(px(20.0))
                     .text_color(text_col)
                     .cursor_pointer()
                     .on_mouse_down(
@@ -182,15 +190,25 @@ impl WorkspaceView {
                         // 一键固定 / 取消固定图钉按钮（固定后禁止单独关闭）
                         div()
                             .id(("tab-pin", id))
-                            .w(px(16.0))
-                            .h(px(16.0))
+                            .w(px(26.0))
+                            .h(px(26.0))
                             .flex()
                             .items_center()
                             .justify_center()
                             .rounded_full()
-                            .when(!is_pinned, |d| d.opacity(0.42))
+                            .when(!is_pinned, |d| d.opacity(0.48))
                             .hover(|s| s.opacity(1.0).bg(colors.control_hover_bg))
                             .cursor_pointer()
+                            .tooltip_show_delay(TOOLTIP_DELAY)
+                            .tooltip(icon_tooltip(
+                                if is_pinned {
+                                    "取消固定标签"
+                                } else {
+                                    "固定标签"
+                                },
+                                None,
+                                colors,
+                            ))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
@@ -201,17 +219,13 @@ impl WorkspaceView {
                             )
                             .child(self.render_sf_icon(
                                 if is_pinned { "pin.fill" } else { "pin" },
-                                if is_pinned {
-                                    colors.accent_rgb
-                                } else {
-                                    colors.icon_muted_rgb
-                                },
-                                10.5,
+                                colors.danger_rgb,
+                                16.0,
                                 if is_pinned { "📌" } else { "📍" },
                             )),
                     )
                     .when(!is_pinned, |d| {
-                        d.child(self.render_sf_icon(tab_sym, tab_tint, 12.5, "•"))
+                        d.child(self.render_sf_icon(tab_sym, tab_tint, 18.5, "•"))
                     })
                     .child(
                         div()
@@ -225,8 +239,8 @@ impl WorkspaceView {
                         d.child(
                             div()
                                 .id(("tab-close", id))
-                                .w(px(16.0))
-                                .h(px(16.0))
+                                .w(px(24.0))
+                                .h(px(24.0))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -236,6 +250,8 @@ impl WorkspaceView {
                                     s.bg(colors.control_hover_bg)
                                         .text_color(colors.text_primary)
                                 })
+                                .tooltip_show_delay(TOOLTIP_DELAY)
+                                .tooltip(icon_tooltip("关闭标签", Some("⌘W"), colors))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, window, cx| {
@@ -246,7 +262,7 @@ impl WorkspaceView {
                                 .child(self.render_sf_icon(
                                     "xmark",
                                     colors.icon_muted_rgb,
-                                    9.0,
+                                    13.5,
                                     "×",
                                 )),
                         )
@@ -258,7 +274,7 @@ impl WorkspaceView {
         div()
             .flex()
             .items_center()
-            .h(px(42.0))
+            .h(px(48.0))
             .pl(px(80.0))
             .pr_3()
             .gap_1p5()
@@ -266,6 +282,8 @@ impl WorkspaceView {
             .child(
                 div()
                     .id("tab-strip-scroll")
+                    .h_full()
+                    .px_1p5()
                     .flex()
                     .items_center()
                     .gap_1p5()
@@ -279,19 +297,21 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(28.0))
-                    .h(px(28.0))
+                    .w(px(34.0))
+                    .h(px(34.0))
                     .rounded_full()
                     .bg(colors.control_bg)
                     .border_1()
                     .border_color(colors.glass_border)
                     .hover(|s| s.bg(colors.control_hover_bg))
                     .cursor_pointer()
+                    .tooltip_show_delay(TOOLTIP_DELAY)
+                    .tooltip(icon_tooltip("新建标签页", Some("⌘T"), colors))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| this.on_new_tab(&NewTab, window, cx)),
                     )
-                    .child(self.render_sf_icon("plus", colors.icon_primary_rgb, 12.0, "+")),
+                    .child(self.render_sf_icon("plus", colors.icon_primary_rgb, 18.0, "+")),
             )
             .when(has_closed, |d| {
                 d.child(
@@ -300,14 +320,16 @@ impl WorkspaceView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .w(px(28.0))
-                        .h(px(28.0))
+                        .w(px(34.0))
+                        .h(px(34.0))
                         .rounded_full()
                         .bg(colors.control_bg)
                         .border_1()
                         .border_color(colors.glass_border)
                         .hover(|s| s.bg(colors.control_hover_bg))
                         .cursor_pointer()
+                        .tooltip_show_delay(TOOLTIP_DELAY)
+                        .tooltip(icon_tooltip("恢复关闭的标签", Some("⌘⇧T"), colors))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
@@ -317,7 +339,7 @@ impl WorkspaceView {
                         .child(self.render_sf_icon(
                             "arrow.uturn.backward",
                             colors.icon_primary_rgb,
-                            12.0,
+                            18.0,
                             "↺",
                         )),
                 )
@@ -353,11 +375,12 @@ impl WorkspaceView {
                     .id(("bm-bar-item", id))
                     .flex()
                     .items_center()
-                    .gap_1()
-                    .h(px(22.0))
-                    .px_2()
+                    .gap_1p5()
+                    .h(px(28.0))
+                    .px_2p5()
                     .rounded_full()
-                    .text_xs()
+                    .text_size(px(15.0))
+                    .line_height(px(20.0))
                     .whitespace_nowrap()
                     .cursor_pointer()
                     .when(active, |d| {
@@ -395,7 +418,7 @@ impl WorkspaceView {
                             this.open_bookmark_path(path_mid.clone(), true, window, cx);
                         }),
                     )
-                    .child(self.render_sf_icon("star.fill", 0xf59e0b, 10.5, "★"))
+                    .child(self.render_sf_icon("star.fill", 0xf59e0b, 16.0, "★"))
                     .child(bm.title)
                     .into_any_element()
             })
@@ -405,7 +428,7 @@ impl WorkspaceView {
             .flex()
             .items_center()
             .gap_1p5()
-            .h(px(30.0))
+            .h(px(36.0))
             .px_3()
             .pb_1()
             .child(
@@ -419,7 +442,8 @@ impl WorkspaceView {
                     .when(chips.is_empty(), |d| {
                         d.child(
                             div()
-                                .text_xs()
+                                .text_size(px(15.0))
+                                .line_height(px(20.0))
                                 .text_color(colors.text_muted)
                                 .px_1()
                                 .child("书签栏为空 · 点击地址栏右侧 ☆ 或按 ⌘D 一键收藏当前目录"),
@@ -433,13 +457,14 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .h(px(22.0))
-                    .px_2()
+                    .h(px(28.0))
+                    .px_2p5()
                     .rounded_full()
                     .bg(colors.control_bg)
                     .border_1()
                     .border_color(colors.glass_border)
-                    .text_xs()
+                    .text_size(px(15.0))
+                    .line_height(px(20.0))
                     .text_color(colors.text_muted)
                     .hover(|s| {
                         s.bg(colors.control_hover_bg)
@@ -525,7 +550,7 @@ impl WorkspaceView {
                     }
                     cx.notify();
                 }))
-                .child(self.render_sf_icon(symbol, icon_tint, 15.0, "•"))
+                .child(self.render_sf_icon(symbol, icon_tint, 30.0, "•"))
                 .child(
                     div()
                         .flex_1()
