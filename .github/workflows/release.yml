@@ -1,0 +1,83 @@
+name: Release macOS DMG
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos-arm64:
+    name: Build & Publish macOS arm64 DMG
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Enforce main-branch release rule
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "Release builds must come from commits merged into main." >&2
+            exit 1
+          fi
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run quality gates
+        run: ./scripts/check.sh
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="v${VERSION}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Package macOS arm64 DMG
+        run: ./scripts/package_dmg.sh "${{ steps.meta.outputs.tag }}"
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VERSION="${{ steps.meta.outputs.version }}"
+          DMG="target/release/dist/Reveal-${VERSION}-macos-arm64.dmg"
+          SUMS="target/release/dist/SHA256SUMS"
+          NOTES_FILE="$(mktemp)"
+          sed 's/^          //' <<EOF > "$NOTES_FILE"
+          ## 安装说明（macOS Apple Silicon / arm64）
+
+          1. 下载下方 \`Reveal-${VERSION}-macos-arm64.dmg\`，双击挂载后将 **Reveal.app** 拖入 **Applications（应用程序）** 文件夹。
+          2. 当前版本使用 ad-hoc 本地签名（未经 Apple 付费公证），首次从浏览器下载打开若触发 macOS Gatekeeper 提示「无法验证开发者 / 已损坏」，请在终端执行一次：
+             \`\`\`bash
+             xattr -cr /Applications/Reveal.app
+             \`\`\`
+          3. 如需查看「废纸篓」，请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中勾选 **Reveal**；如需接管其他 App 的打开文件夹行为，可在右上角设置弹窗中一键「设为默认」。
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG" "$SUMS" --clobber
+          else
+            gh release create "$TAG" "$DMG" "$SUMS" \
+              --title "Reveal ${TAG}" \
+              --notes-file "$NOTES_FILE"
+          fi
+          rm -f "$NOTES_FILE"

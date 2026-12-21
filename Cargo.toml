@@ -1,6 +1,6 @@
 [package]
 name = "reveal"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "基于 Rust 和 GPUI 构建的 macOS 原生浏览器标签式文件管理器"
 

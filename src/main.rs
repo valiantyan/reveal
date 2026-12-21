@@ -7,7 +7,9 @@ mod ui;
 
 use crate::config::{AppConfig, BookmarkStore, SessionState, index_cache_path};
 use crate::fs::{DirWatcher, TransferEngine};
-use crate::macos::{FileClipboard, IconCache, QuickLookController};
+use crate::macos::{
+    FileClipboard, IconCache, QuickLookController, extract_cli_open_paths, parse_file_url_to_path,
+};
 use crate::search::GlobalIndex;
 use crate::ui::actions::{
     CloseTab, NewTab, NewWindow, OpenBookmarks, OpenSessions, QuitApp, ReopenTab,
@@ -47,7 +49,25 @@ fn main() {
 
     let session = SessionState::load();
     let services_reopen = services.clone();
+    let (open_tx, open_rx) = crossbeam_channel::unbounded::<Vec<std::path::PathBuf>>();
+    let cli_paths = extract_cli_open_paths(std::env::args());
+    if !cli_paths.is_empty() {
+        let _ = open_tx.send(cli_paths);
+    }
+
     let app = application();
+
+    // 接收 macOS LaunchServices / NSFileViewer 传入的目录或文件 URL（兼容冷启动与运行中热唤起）
+    let open_tx_urls = open_tx.clone();
+    app.on_open_urls(move |urls| {
+        let paths: Vec<std::path::PathBuf> = urls
+            .iter()
+            .filter_map(|u| parse_file_url_to_path(u))
+            .collect();
+        if !paths.is_empty() {
+            let _ = open_tx_urls.send(paths);
+        }
+    });
 
     // 关闭所有窗口后，点击 Dock 图标时重新打开主窗口
     app.on_reopen(move |cx: &mut App| {
@@ -106,5 +126,27 @@ fn main() {
                 WorkspaceView::open_window(services.clone(), Some(win), cx);
             }
         }
+
+        // 先排空冷启动时已入队的外部路径，再挂起零轮询异步任务处理后续热唤起
+        while let Ok(paths) = open_rx.try_recv() {
+            WorkspaceView::open_external_in_app(services.clone(), paths, cx);
+        }
+        let services_external = services.clone();
+        cx.spawn(async move |cx| {
+            loop {
+                let rx = open_rx.clone();
+                let Ok(paths) = cx
+                    .background_executor()
+                    .spawn(async move { rx.recv() })
+                    .await
+                else {
+                    break;
+                };
+                cx.update(|cx| {
+                    WorkspaceView::open_external_in_app(services_external.clone(), paths, cx);
+                });
+            }
+        })
+        .detach();
     });
 }

@@ -406,4 +406,29 @@ impl WorkspaceView {
         self.save_session_or_toast(cx);
         window.focus(&self.focus_handle, cx);
     }
+
+    /// 处理由 macOS LaunchServices / 命令行外部传入的目录或文件路径
+    pub(crate) fn open_external_paths(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for path in paths {
+            if is_browsable_dir(path) {
+                let already_active = self.search.results.is_none()
+                    && matches!(&self.tab_bar.active().kind, TabKind::Directory(cur) if cur == path);
+                if !already_active {
+                    self.navigate_to(path.clone(), true, cx);
+                }
+                window.focus(&self.focus_handle, cx);
+            } else if path.exists() {
+                let same_parent = self.search.results.is_none()
+                    && path.parent().is_some_and(|parent| {
+                        matches!(&self.tab_bar.active().kind, TabKind::Directory(cur) if cur == parent)
+                    });
+                self.open_and_select_file(path.clone(), !same_parent, window, cx);
+            }
+        }
+    }
 }

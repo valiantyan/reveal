@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
 echo "==> Checking shell scripts syntax"
-bash -n scripts/bundle_macos.sh scripts/check.sh
+bash -n scripts/bundle_macos.sh scripts/check.sh scripts/package_dmg.sh
 
 echo "==> Checking rustfmt"
 cargo fmt --all -- --check
