@@ -31,10 +31,10 @@ use crate::ui::pages::{BookmarksPage, BookmarksPageEvent, SessionsPage, Sessions
 use crate::ui::text_input::{InputEvent, TextInput};
 use crate::ui::theme::ThemeColors;
 use gpui::{
-    App, Context, Entity, ExternalPaths, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, Point, Render, SharedString, Styled, Subscription,
-    TitlebarOptions, UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowOptions,
-    div, point, prelude::*, px, size,
+    App, Context, Entity, ExternalDragPayload, ExternalPaths, FileDragPaths, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, Render,
+    SharedString, Styled, Subscription, TitlebarOptions, UniformListScrollHandle, Window,
+    WindowBackgroundAppearance, WindowOptions, div, point, prelude::*, px, size,
 };
 use parking_lot::RwLock;
 use std::collections::{HashMap, VecDeque};
@@ -67,8 +67,23 @@ struct DraggedTab {
 
 #[derive(Clone)]
 struct DraggedFiles {
-    paths: Arc<Vec<PathBuf>>,
+    items: Arc<Vec<(PathBuf, bool)>>,
     label: SharedString,
+}
+
+impl DraggedFiles {
+    fn paths(&self) -> Vec<PathBuf> {
+        self.items.iter().map(|(path, _)| path.clone()).collect()
+    }
+
+    fn to_external_payload(&self) -> Option<ExternalDragPayload> {
+        if self.items.is_empty() {
+            return None;
+        }
+        Some(ExternalDragPayload::Files(FileDragPaths::new(
+            self.items.iter().cloned(),
+        )))
+    }
 }
 
 #[derive(Clone)]
@@ -859,5 +874,44 @@ impl Render for WorkspaceView {
             )
             .child(self.render_status_bar(colors))
             .children(overlays)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dragged_files_empty_returns_none_for_external_payload() {
+        let drag = DraggedFiles {
+            items: Arc::new(Vec::new()),
+            label: SharedString::from(""),
+        };
+        assert!(drag.paths().is_empty());
+        assert_eq!(drag.to_external_payload(), None);
+    }
+
+    #[test]
+    fn dragged_files_preserves_paths_and_directory_flags_for_external_drag() {
+        let entries = vec![
+            (PathBuf::from("/tmp/project/build.gradle"), false),
+            (PathBuf::from("/tmp/project/src"), true),
+        ];
+        let drag = DraggedFiles {
+            items: Arc::new(entries.clone()),
+            label: SharedString::from("2 个项目"),
+        };
+
+        assert_eq!(
+            drag.paths(),
+            vec![
+                PathBuf::from("/tmp/project/build.gradle"),
+                PathBuf::from("/tmp/project/src"),
+            ]
+        );
+        assert_eq!(
+            drag.to_external_payload(),
+            Some(ExternalDragPayload::Files(FileDragPaths::new(entries)))
+        );
     }
 }

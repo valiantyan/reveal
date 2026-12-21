@@ -2,6 +2,11 @@
 
 本文件记录 Reveal 每个正式版本的变更内容，同时作为 `.github/workflows/release.yml` 自动生成 GitHub Release 更新说明的唯一权威数据源。每个版本章节必须使用二级标题 `## vX.Y.Z`。
 
+## v1.1.4
+
+### 问题修复
+- **修复无法将文件/文件夹从 Reveal 拖出到外部编辑器与其他 macOS 应用的问题**：在列表视图与网格视图（含搜索结果视图）的条目拖拽上接入 GPUI 原生 `external_drag_payload`（零主线程 I/O 传递路径与目录标记），当鼠标拖离 Reveal 窗口边界时自动升级为 macOS 原生 `NSDraggingSession` 并写入标准文件 `NSURL`；任意文件类型（如 `build.gradle`、源码、图片等）及目录均支持单选与多选直接拖入外部编辑器（如 Windsurf/winc、VS Code、Xcode、TextEdit）、Finder、终端等应用，同时保留窗口内拖拽移动/复制及拖出后折返原窗口的无缝还原体验。
+
 ## v1.1.3
 
 ### 问题修复

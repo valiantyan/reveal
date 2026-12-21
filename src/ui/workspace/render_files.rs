@@ -252,8 +252,8 @@ impl WorkspaceView {
                     cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                         let entries =
                             this.visible_slice_cloned(range.start, range.end - range.start);
-                        // 整批仅计算一次多选拖拽列表，用 Arc 共享避免大目录全选时逐行克隆 Vec<PathBuf>
-                        let shared_selected = Arc::new(this.selected_paths());
+                        // 整批仅计算一次多选拖拽列表，用 Arc 共享避免大目录全选时逐行克隆 Vec
+                        let shared_selected = Arc::new(this.selected_drag_items());
 
                         let mut rows = Vec::with_capacity(entries.len());
                         for (offset, entry) in entries.into_iter().enumerate() {
@@ -265,18 +265,18 @@ impl WorkspaceView {
                             let is_renaming = this.renaming_path.as_ref() == Some(&path);
                             let icon_el = this.render_file_icon(&entry, 22.0, false, colors, cx);
 
-                            let drag_paths = if is_selected {
+                            let drag_items = if is_selected && !shared_selected.is_empty() {
                                 Arc::clone(&shared_selected)
                             } else {
-                                Arc::new(vec![path.clone()])
+                                Arc::new(vec![(path.clone(), entry.is_dir)])
                             };
-                            let drag_label = if drag_paths.len() > 1 {
-                                format!("{} 个项目", drag_paths.len())
+                            let drag_label = if drag_items.len() > 1 {
+                                format!("{} 个项目", drag_items.len())
                             } else {
                                 entry.name.clone()
                             };
                             let drag_payload = DraggedFiles {
-                                paths: drag_paths,
+                                items: drag_items,
                                 label: SharedString::from(drag_label),
                             };
 
@@ -411,6 +411,9 @@ impl WorkspaceView {
                                     cx.new(|_| DragPreview {
                                         label: drag.label.clone(),
                                     })
+                                })
+                                .external_drag_payload(|drag: &DraggedFiles, _, _| {
+                                    drag.to_external_payload()
                                 });
 
                             if browsable {
@@ -425,11 +428,7 @@ impl WorkspaceView {
                                             } else {
                                                 TransferOp::Move
                                             };
-                                            this.submit_transfer(
-                                                op,
-                                                drag.paths.as_ref().clone(),
-                                                p_drop.clone(),
-                                            );
+                                            this.submit_transfer(op, drag.paths(), p_drop.clone());
                                             cx.notify();
                                         },
                                     ));
@@ -473,7 +472,7 @@ impl WorkspaceView {
                 let slice_start = range.start * cols;
                 let slice_len = (range.end - range.start) * cols;
                 let visible_slice = this.visible_slice_cloned(slice_start, slice_len);
-                let shared_selected = Arc::new(this.selected_paths());
+                let shared_selected = Arc::new(this.selected_drag_items());
                 let mut rows = Vec::with_capacity(range.end - range.start);
 
                 for (rel_row, row_idx) in range.enumerate() {
@@ -494,18 +493,18 @@ impl WorkspaceView {
                         let is_renaming = this.renaming_path.as_ref() == Some(&path);
                         let icon_el = this.render_file_icon(entry, 58.0, true, colors, cx);
 
-                        let drag_paths = if is_selected {
+                        let drag_items = if is_selected && !shared_selected.is_empty() {
                             Arc::clone(&shared_selected)
                         } else {
-                            Arc::new(vec![path.clone()])
+                            Arc::new(vec![(path.clone(), entry.is_dir)])
                         };
-                        let drag_label = if drag_paths.len() > 1 {
-                            format!("{} 个项目", drag_paths.len())
+                        let drag_label = if drag_items.len() > 1 {
+                            format!("{} 个项目", drag_items.len())
                         } else {
                             entry.name.clone()
                         };
                         let drag_payload = DraggedFiles {
-                            paths: drag_paths,
+                            items: drag_items,
                             label: SharedString::from(drag_label),
                         };
 
@@ -555,6 +554,9 @@ impl WorkspaceView {
                                 cx.new(|_| DragPreview {
                                     label: drag.label.clone(),
                                 })
+                            })
+                            .external_drag_payload(|drag: &DraggedFiles, _, _| {
+                                drag.to_external_payload()
                             });
 
                         if browsable {
@@ -569,11 +571,7 @@ impl WorkspaceView {
                                         } else {
                                             TransferOp::Move
                                         };
-                                        this.submit_transfer(
-                                            op,
-                                            drag.paths.as_ref().clone(),
-                                            p_drop.clone(),
-                                        );
+                                        this.submit_transfer(op, drag.paths(), p_drop.clone());
                                         cx.notify();
                                     },
                                 ));

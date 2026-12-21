@@ -184,11 +184,7 @@ impl WorkspaceView {
                                 } else {
                                     TransferOp::Move
                                 };
-                                this.submit_transfer(
-                                    op,
-                                    drag.paths.as_ref().clone(),
-                                    tab_dir.clone(),
-                                );
+                                this.submit_transfer(op, drag.paths(), tab_dir.clone());
                                 cx.notify();
                             },
                         ))
@@ -596,14 +592,14 @@ impl WorkspaceView {
                 .on_drop(cx.listener(move |this, drag: &DraggedFiles, window, cx| {
                     if is_trash {
                         // 拖放到废纸篓走 macOS 原生 Trash API，支持放回原处与外接卷
-                        this.trash_paths_async(drag.paths.as_ref().clone(), cx);
+                        this.trash_paths_async(drag.paths(), cx);
                     } else {
                         let op = if window.modifiers().alt {
                             TransferOp::Copy
                         } else {
                             TransferOp::Move
                         };
-                        this.submit_transfer(op, drag.paths.as_ref().clone(), drop_dir.clone());
+                        this.submit_transfer(op, drag.paths(), drop_dir.clone());
                     }
                     cx.notify();
                 }))

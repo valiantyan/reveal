@@ -106,6 +106,20 @@ impl WorkspaceView {
         out
     }
 
+    pub(super) fn selected_drag_items(&self) -> Vec<(PathBuf, bool)> {
+        let selected = &self.tab_bar.active().selected;
+        if selected.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(selected.len());
+        self.for_each_visible(|e| {
+            if selected.contains(&e.path) {
+                out.push((e.path.clone(), e.is_dir));
+            }
+        });
+        out
+    }
+
     pub(super) fn visible_path_at(&self, idx: usize) -> Option<PathBuf> {
         if let Some(res) = &self.search.results {
             res.hits.get(idx).map(|h| h.entry.path.clone())
