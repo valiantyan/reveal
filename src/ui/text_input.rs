@@ -38,6 +38,7 @@ pub struct TextInput {
     disabled: bool,
     scroll_x: Pixels,
     follow_cursor: bool,
+    is_selecting: bool,
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
@@ -68,6 +69,7 @@ impl TextInput {
             disabled: false,
             scroll_x: px(0.0),
             follow_cursor: true,
+            is_selecting: false,
         }
     }
 
@@ -86,6 +88,9 @@ impl TextInput {
     /// 禁用态：禁止聚焦与编辑，但保留末尾优先显示与横向滚轮浏览
     pub fn set_disabled(&mut self, disabled: bool) {
         self.disabled = disabled;
+        if disabled {
+            self.is_selecting = false;
+        }
     }
 
     /// 恢复自动跟随模式（如失焦后让地址栏重新滚回末尾）
@@ -140,6 +145,7 @@ impl TextInput {
         self.selection_reversed = false;
         self.marked_range = None;
         self.follow_cursor = true;
+        self.is_selecting = false;
         cx.notify();
     }
 
@@ -147,6 +153,7 @@ impl TextInput {
         self.selected_range = 0..self.content.len();
         self.selection_reversed = false;
         self.follow_cursor = true;
+        self.is_selecting = false;
         cx.notify();
     }
 
@@ -158,6 +165,7 @@ impl TextInput {
         self.selected_range = 0..end;
         self.selection_reversed = false;
         self.follow_cursor = true;
+        self.is_selecting = false;
         cx.notify();
     }
 
@@ -179,17 +187,21 @@ impl TextInput {
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         let offset = self.clamp_boundary(offset);
-        if self.selection_reversed {
-            self.selected_range.start = offset;
-        } else {
-            self.selected_range.end = offset;
-        }
-        if self.selected_range.end < self.selected_range.start {
-            self.selection_reversed = !self.selection_reversed;
-            self.selected_range = self.selected_range.end..self.selected_range.start;
-        }
+        let (range, reversed) =
+            extend_selection_to(self.selected_range.clone(), self.selection_reversed, offset);
+        self.selected_range = range;
+        self.selection_reversed = reversed;
         self.follow_cursor = true;
         cx.notify();
+    }
+
+    fn index_for_mouse_x(&self, mouse_x: Pixels) -> Option<usize> {
+        if self.content.is_empty() {
+            return Some(0);
+        }
+        let (bounds, layout) = (self.last_bounds?, self.last_layout.as_ref()?);
+        let local_x = (mouse_x - bounds.left() + self.scroll_x).max(px(0.0));
+        Some(layout.closest_index_for_x(local_x))
     }
 
     fn prev_boundary(&self, offset: usize) -> usize {
@@ -405,6 +417,7 @@ impl EntityInputHandler for TextInput {
         );
         let new_cursor = range.start + new_text.len();
         self.selected_range = new_cursor..new_cursor;
+        self.selection_reversed = false;
         self.marked_range = None;
         self.follow_cursor = true;
         cx.emit(InputEvent::Changed(self.content.clone()));
@@ -444,6 +457,7 @@ impl EntityInputHandler for TextInput {
                 (range.start + rel.start).min(max_end)..(range.start + rel.end).min(max_end)
             })
             .unwrap_or(max_end..max_end);
+        self.selection_reversed = false;
         self.follow_cursor = true;
         cx.emit(InputEvent::Changed(self.content.clone()));
         cx.notify();
@@ -639,6 +653,35 @@ impl gpui::Element for TextElement {
                 ElementInputHandler::new(bounds, self.input.clone()),
                 cx,
             );
+            // 窗口级监听拖动与松开，保证指针划出输入框左右/上下边界时仍能选至首尾并可靠结束选区
+            let input_for_move = self.input.clone();
+            window.on_mouse_event(move |ev: &gpui::MouseMoveEvent, phase, window, cx| {
+                if phase != gpui::DispatchPhase::Capture || !input_for_move.read(cx).is_selecting {
+                    return;
+                }
+                input_for_move.update(cx, |input, cx| {
+                    if input.disabled || !ev.dragging() || !input.focus_handle.is_focused(window) {
+                        input.is_selecting = false;
+                        return;
+                    }
+                    if let Some(idx) = input.index_for_mouse_x(ev.position.x)
+                        && idx != input.cursor_offset()
+                    {
+                        input.select_to(idx, cx);
+                    }
+                });
+            });
+            let input_for_up = self.input.clone();
+            window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, _, cx| {
+                if phase == gpui::DispatchPhase::Capture
+                    && ev.button == gpui::MouseButton::Left
+                    && input_for_up.read(cx).is_selecting
+                {
+                    input_for_up.update(cx, |input, _| {
+                        input.is_selecting = false;
+                    });
+                }
+            });
         }
         let painted_line = prepaint.line.take();
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -704,14 +747,15 @@ impl Render for TextInput {
                             let was_focused = this.focus_handle.is_focused(window);
                             window.focus(&this.focus_handle, cx);
                             if (!was_focused && this.select_all_on_click) || ev.click_count >= 2 {
+                                this.is_selecting = false;
                                 this.select_all_text(cx);
-                            } else if let (Some(bounds), Some(layout)) =
-                                (this.last_bounds, this.last_layout.as_ref())
-                            {
-                                let local_x =
-                                    (ev.position.x - bounds.left() + this.scroll_x).max(px(0.0));
-                                let idx = layout.closest_index_for_x(local_x);
-                                this.move_to(idx, cx);
+                            } else if let Some(idx) = this.index_for_mouse_x(ev.position.x) {
+                                if ev.modifiers.shift {
+                                    this.select_to(idx, cx);
+                                } else {
+                                    this.move_to(idx, cx);
+                                }
+                                this.is_selecting = true;
                             }
                         }),
                     )
@@ -744,6 +788,24 @@ impl Render for TextInput {
                 input: cx.entity().clone(),
             })
     }
+}
+
+/// 将活动选区端延伸至 `offset`（需为合法 UTF-8 边界），跨越锚点时自动翻转选区方向
+pub(crate) fn extend_selection_to(
+    mut range: Range<usize>,
+    mut reversed: bool,
+    offset: usize,
+) -> (Range<usize>, bool) {
+    if reversed {
+        range.start = offset;
+    } else {
+        range.end = offset;
+    }
+    if range.end < range.start {
+        reversed = !reversed;
+        range = range.end..range.start;
+    }
+    (range, reversed)
 }
 
 /// 计算单行输入框的水平视口滚动偏移（px >= 0）
@@ -853,5 +915,33 @@ mod tests {
             compute_horizontal_scroll(scrolled_right, 500.0, 200.0, 0.0, true, true, false),
             0.0
         );
+    }
+
+    #[test]
+    fn drag_selection_extends_forward_backward_and_across_anchor() {
+        let path = "/Users/yanhao/Desktop/allsaints_code/vansound-5-7";
+        let anchor = path.find("vansound-5-7").unwrap();
+        let end = path.len();
+
+        // 光标在 vansound-5-7 前向后拖选至末尾
+        let (range, reversed) = extend_selection_to(anchor..anchor, false, end);
+        assert_eq!(&path[range.clone()], "vansound-5-7");
+        assert!(!reversed);
+
+        // 拖回锚点前跨越锚点，自动反转为向左选区
+        let before = path.find("allsaints_code").unwrap();
+        let (range, reversed) = extend_selection_to(range, reversed, before);
+        assert_eq!(&path[range.clone()], "allsaints_code/");
+        assert!(reversed);
+
+        // 再次向右跨越锚点，恢复正向选区
+        let (range, reversed) = extend_selection_to(range, reversed, end);
+        assert_eq!(&path[range.clone()], "vansound-5-7");
+        assert!(!reversed);
+
+        // 拖回锚点收起选区
+        let (range, reversed) = extend_selection_to(range, reversed, anchor);
+        assert_eq!(range, anchor..anchor);
+        assert!(!reversed);
     }
 }
