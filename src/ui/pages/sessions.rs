@@ -351,19 +351,34 @@ impl Render for SessionsPage {
                                 )
                                 .when(is_dir, |row_div| {
                                     row_div.child(
-                                        pill_btn(("ses-edit", id), "改路径", colors, false)
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.begin_edit(
-                                                        id,
-                                                        current_addr_for_edit.clone(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }),
-                                            ),
+                                        div()
+                                            .id(("ses-edit", id))
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_full()
+                                            .bg(colors.control_bg)
+                                            .border_1()
+                                            .border_color(colors.glass_border)
+                                            .when(is_pinned, |b| {
+                                                b.opacity(0.45).text_color(colors.text_muted)
+                                            })
+                                            .when(!is_pinned, |b| {
+                                                b.hover(|s| s.bg(colors.control_hover_bg))
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.begin_edit(
+                                                                id,
+                                                                current_addr_for_edit.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                            })
+                                            .child("改路径"),
                                     )
                                 })
                                 .child(circle_btn(("ses-up", id), "↑", colors).on_mouse_down(

@@ -4,10 +4,10 @@ use crate::ui::actions::{
     InputSubmitCmd,
 };
 use gpui::{
-    App, Bounds, ClipboardItem, Context, ElementId, ElementInputHandler, Entity,
+    App, Bounds, ClipboardItem, ContentMask, Context, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, Hsla, LayoutId, PaintQuad, Pixels,
-    Point, Render, ShapedLine, SharedString, Style, TextRun, UTF16Selection, Window, div, fill,
-    point, prelude::*, px, size,
+    Point, Render, ScrollEvent, ShapedLine, SharedString, Style, TextRun, UTF16Selection, Window,
+    div, fill, point, prelude::*, px, size,
 };
 use std::ops::Range;
 
@@ -34,6 +34,10 @@ pub struct TextInput {
     selection_bg: Hsla,
     cursor_color: Hsla,
     select_all_on_click: bool,
+    scroll_to_end_on_blur: bool,
+    disabled: bool,
+    scroll_x: Pixels,
+    follow_cursor: bool,
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
@@ -60,6 +64,10 @@ impl TextInput {
             selection_bg: gpui::rgba(0x3b82f655).into(),
             cursor_color: gpui::rgb(0x3b82f6).into(),
             select_all_on_click: false,
+            scroll_to_end_on_blur: false,
+            disabled: false,
+            scroll_x: px(0.0),
+            follow_cursor: true,
         }
     }
 
@@ -67,6 +75,45 @@ impl TextInput {
     pub fn with_select_all_on_click(mut self, enabled: bool) -> Self {
         self.select_all_on_click = enabled;
         self
+    }
+
+    /// 路径栏模式：未聚焦且内容溢出时默认滚至末尾，优先展示当前目录与最近父目录
+    pub fn with_scroll_to_end_on_blur(mut self, enabled: bool) -> Self {
+        self.scroll_to_end_on_blur = enabled;
+        self
+    }
+
+    /// 禁用态：禁止聚焦与编辑，但保留末尾优先显示与横向滚轮浏览
+    pub fn set_disabled(&mut self, disabled: bool) {
+        self.disabled = disabled;
+    }
+
+    /// 恢复自动跟随模式（如失焦后让地址栏重新滚回末尾）
+    pub fn reset_manual_scroll(&mut self, cx: &mut Context<Self>) {
+        self.follow_cursor = true;
+        cx.notify();
+    }
+
+    /// 当前输入内容是否超出可视宽度
+    pub fn is_overflowing(&self) -> bool {
+        if self.content.is_empty() {
+            return false;
+        }
+        let (Some(bounds), Some(layout)) = (self.last_bounds, self.last_layout.as_ref()) else {
+            return false;
+        };
+        layout.x_for_index(self.content.len()) > bounds.size.width - px(2.0)
+    }
+
+    fn max_scroll_x(&self) -> Pixels {
+        if self.content.is_empty() {
+            return px(0.0);
+        }
+        let (Some(bounds), Some(layout)) = (self.last_bounds, self.last_layout.as_ref()) else {
+            return px(0.0);
+        };
+        let text_w = layout.x_for_index(self.content.len());
+        (text_w + px(6.0) - bounds.size.width).max(px(0.0))
     }
 
     pub fn set_colors(
@@ -92,12 +139,14 @@ impl TextInput {
         self.selected_range = len..len;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.follow_cursor = true;
         cx.notify();
     }
 
     pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
         self.selected_range = 0..self.content.len();
         self.selection_reversed = false;
+        self.follow_cursor = true;
         cx.notify();
     }
 
@@ -108,6 +157,7 @@ impl TextInput {
         };
         self.selected_range = 0..end;
         self.selection_reversed = false;
+        self.follow_cursor = true;
         cx.notify();
     }
 
@@ -123,6 +173,7 @@ impl TextInput {
         let clamped = self.clamp_boundary(offset);
         self.selected_range = clamped..clamped;
         self.selection_reversed = false;
+        self.follow_cursor = true;
         cx.notify();
     }
 
@@ -137,6 +188,7 @@ impl TextInput {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
+        self.follow_cursor = true;
         cx.notify();
     }
 
@@ -354,6 +406,7 @@ impl EntityInputHandler for TextInput {
         let new_cursor = range.start + new_text.len();
         self.selected_range = new_cursor..new_cursor;
         self.marked_range = None;
+        self.follow_cursor = true;
         cx.emit(InputEvent::Changed(self.content.clone()));
         cx.notify();
     }
@@ -391,6 +444,7 @@ impl EntityInputHandler for TextInput {
                 (range.start + rel.start).min(max_end)..(range.start + rel.end).min(max_end)
             })
             .unwrap_or(max_end..max_end);
+        self.follow_cursor = true;
         cx.emit(InputEvent::Changed(self.content.clone()));
         cx.notify();
     }
@@ -404,15 +458,13 @@ impl EntityInputHandler for TextInput {
     ) -> Option<Bounds<Pixels>> {
         let last_layout = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
+        let x_start = (bounds.left() + last_layout.x_for_index(range.start) - self.scroll_x)
+            .clamp(bounds.left(), bounds.right());
+        let x_end = (bounds.left() + last_layout.x_for_index(range.end) - self.scroll_x)
+            .clamp(bounds.left(), bounds.right());
         Some(Bounds::from_corners(
-            point(
-                bounds.left() + last_layout.x_for_index(range.start),
-                bounds.top(),
-            ),
-            point(
-                bounds.left() + last_layout.x_for_index(range.end),
-                bounds.bottom(),
-            ),
+            point(x_start, bounds.top()),
+            point(x_end, bounds.bottom()),
         ))
     }
 
@@ -424,7 +476,8 @@ impl EntityInputHandler for TextInput {
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
-        let utf8_index = last_layout.closest_index_for_x(line_point.x);
+        let utf8_index =
+            last_layout.closest_index_for_x((line_point.x + self.scroll_x).max(px(0.0)));
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -437,6 +490,7 @@ struct PrepaintState {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
+    scroll_x: Pixels,
 }
 
 impl gpui::Element for TextElement {
@@ -477,12 +531,18 @@ impl gpui::Element for TextElement {
         let content = input.content.clone();
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
+        let is_focused = !input.disabled && input.focus_handle.is_focused(window);
+        let current_scroll = input.scroll_x;
+        let follow_cursor = input.follow_cursor;
+        let scroll_to_end_on_blur = input.scroll_to_end_on_blur;
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
             (input.placeholder.clone(), input.placeholder_color)
+        } else if input.disabled {
+            (SharedString::from(content.clone()), input.placeholder_color)
         } else {
-            (SharedString::from(content), input.text_color)
+            (SharedString::from(content.clone()), input.text_color)
         };
 
         let run = TextRun {
@@ -499,41 +559,62 @@ impl gpui::Element for TextElement {
             .text_system()
             .shape_line(display_text, font_size, &[run], None);
 
-        let cursor_pos = line.x_for_index(cursor);
+        let cursor_pos = if content.is_empty() {
+            px(0.0)
+        } else {
+            line.x_for_index(cursor)
+        };
+        let text_width = if content.is_empty() {
+            px(0.0)
+        } else {
+            line.x_for_index(content.len())
+        };
+        let scroll_x = px(compute_horizontal_scroll(
+            f32::from(current_scroll),
+            f32::from(text_width),
+            f32::from(bounds.size.width),
+            f32::from(cursor_pos),
+            is_focused,
+            follow_cursor,
+            scroll_to_end_on_blur,
+        ));
+
         let (selection, cursor_quad) = if selected_range.is_empty() {
-            (
-                None,
-                Some(fill(
+            let cursor_x = bounds.left() + cursor_pos - scroll_x;
+            let quad = (cursor_x >= bounds.left() - px(1.0)
+                && cursor_x <= bounds.right() + px(1.0))
+            .then(|| {
+                fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top()),
+                        point(cursor_x, bounds.top()),
                         size(px(1.5), bounds.bottom() - bounds.top()),
                     ),
                     input.cursor_color,
-                )),
-            )
+                )
+            });
+            (None, quad)
         } else {
-            (
-                Some(fill(
+            let sel_left = (bounds.left() + line.x_for_index(selected_range.start) - scroll_x)
+                .clamp(bounds.left(), bounds.right());
+            let sel_right = (bounds.left() + line.x_for_index(selected_range.end) - scroll_x)
+                .clamp(bounds.left(), bounds.right());
+            let quad = (sel_right > sel_left).then(|| {
+                fill(
                     Bounds::from_corners(
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.start),
-                            bounds.top(),
-                        ),
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.end),
-                            bounds.bottom(),
-                        ),
+                        point(sel_left, bounds.top()),
+                        point(sel_right, bounds.bottom()),
                     ),
                     input.selection_bg,
-                )),
-                None,
-            )
+                )
+            });
+            (quad, None)
         };
 
         PrepaintState {
             line: Some(line),
             cursor: cursor_quad,
             selection,
+            scroll_x,
         }
     }
 
@@ -547,86 +628,158 @@ impl gpui::Element for TextElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let focus_handle = self.input.read(cx).focus_handle.clone();
-        window.handle_input(
-            &focus_handle,
-            ElementInputHandler::new(bounds, self.input.clone()),
-            cx,
-        );
-        if focus_handle.is_focused(window)
-            && let Some(selection) = prepaint.selection.take()
-        {
-            window.paint_quad(selection);
-        }
-        if let Some(line) = prepaint.line.take() {
-            let _ = line.paint(
-                bounds.origin,
-                window.line_height(),
-                gpui::TextAlign::Left,
-                None,
-                window,
+        let (focus_handle, disabled) = {
+            let input = self.input.read(cx);
+            (input.focus_handle.clone(), input.disabled)
+        };
+        let scroll_x = prepaint.scroll_x;
+        if !disabled {
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.input.clone()),
                 cx,
             );
-            self.input.update(cx, |input, _| {
+        }
+        let painted_line = prepaint.line.take();
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if !disabled
+                && focus_handle.is_focused(window)
+                && let Some(selection) = prepaint.selection.take()
+            {
+                window.paint_quad(selection);
+            }
+            if let Some(line) = painted_line.as_ref() {
+                let _ = line.paint(
+                    point(bounds.origin.x - scroll_x, bounds.origin.y),
+                    window.line_height(),
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+            if !disabled
+                && focus_handle.is_focused(window)
+                && let Some(cursor) = prepaint.cursor.take()
+            {
+                window.paint_quad(cursor);
+            }
+        });
+        self.input.update(cx, |input, _| {
+            input.scroll_x = scroll_x;
+            if let Some(line) = painted_line {
                 input.last_layout = Some(line);
                 input.last_bounds = Some(bounds);
-            });
-        }
-        if focus_handle.is_focused(window)
-            && let Some(cursor) = prepaint.cursor.take()
-        {
-            window.paint_quad(cursor);
-        }
+            }
+        });
     }
 }
 
 impl Render for TextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let disabled = self.disabled;
         div()
-            .key_context("TextInput")
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::on_backspace))
-            .on_action(cx.listener(Self::on_delete))
-            .on_action(cx.listener(Self::on_left))
-            .on_action(cx.listener(Self::on_right))
-            .on_action(cx.listener(Self::on_select_left))
-            .on_action(cx.listener(Self::on_select_right))
-            .on_action(cx.listener(Self::on_home))
-            .on_action(cx.listener(Self::on_end))
-            .on_action(cx.listener(Self::on_select_all))
-            .on_action(cx.listener(Self::on_copy))
-            .on_action(cx.listener(Self::on_cut))
-            .on_action(cx.listener(Self::on_paste))
-            .on_action(cx.listener(Self::on_submit))
-            .on_action(cx.listener(Self::on_submit_cmd))
-            .on_action(cx.listener(Self::on_escape))
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+            .when(!disabled, |d| {
+                d.key_context("TextInput")
+                    .track_focus(&self.focus_handle)
+                    .on_action(cx.listener(Self::on_backspace))
+                    .on_action(cx.listener(Self::on_delete))
+                    .on_action(cx.listener(Self::on_left))
+                    .on_action(cx.listener(Self::on_right))
+                    .on_action(cx.listener(Self::on_select_left))
+                    .on_action(cx.listener(Self::on_select_right))
+                    .on_action(cx.listener(Self::on_home))
+                    .on_action(cx.listener(Self::on_end))
+                    .on_action(cx.listener(Self::on_select_all))
+                    .on_action(cx.listener(Self::on_copy))
+                    .on_action(cx.listener(Self::on_cut))
+                    .on_action(cx.listener(Self::on_paste))
+                    .on_action(cx.listener(Self::on_submit))
+                    .on_action(cx.listener(Self::on_submit_cmd))
+                    .on_action(cx.listener(Self::on_escape))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            let was_focused = this.focus_handle.is_focused(window);
+                            window.focus(&this.focus_handle, cx);
+                            if (!was_focused && this.select_all_on_click) || ev.click_count >= 2 {
+                                this.select_all_text(cx);
+                            } else if let (Some(bounds), Some(layout)) =
+                                (this.last_bounds, this.last_layout.as_ref())
+                            {
+                                let local_x =
+                                    (ev.position.x - bounds.left() + this.scroll_x).max(px(0.0));
+                                let idx = layout.closest_index_for_x(local_x);
+                                this.move_to(idx, cx);
+                            }
+                        }),
+                    )
+                    .cursor_text()
+            })
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                let max_scroll = this.max_scroll_x();
+                if max_scroll <= px(0.0) {
+                    return;
+                }
+                let delta = ev.delta.pixel_delta(px(20.0));
+                let dx = if delta.x.abs() > delta.y.abs() {
+                    delta.x
+                } else {
+                    delta.y
+                };
+                if dx != px(0.0) {
                     cx.stop_propagation();
-                    let was_focused = this.focus_handle.is_focused(window);
-                    window.focus(&this.focus_handle, cx);
-                    if (!was_focused && this.select_all_on_click) || ev.click_count >= 2 {
-                        this.select_all_text(cx);
-                    } else if let (Some(bounds), Some(layout)) =
-                        (this.last_bounds, this.last_layout.as_ref())
-                    {
-                        let local_x = ev.position.x - bounds.left();
-                        let idx = layout.closest_index_for_x(local_x);
-                        this.move_to(idx, cx);
-                    }
-                }),
-            )
+                    this.follow_cursor = false;
+                    this.scroll_x = (this.scroll_x - dx).clamp(px(0.0), max_scroll);
+                    cx.notify();
+                }
+            }))
             .w_full()
             .h_full()
             .flex()
             .items_center()
             .overflow_hidden()
-            .cursor_text()
             .child(TextElement {
                 input: cx.entity().clone(),
             })
     }
+}
+
+/// 计算单行输入框的水平视口滚动偏移（px >= 0）
+pub(crate) fn compute_horizontal_scroll(
+    current_scroll: f32,
+    text_width: f32,
+    viewport_width: f32,
+    cursor_x: f32,
+    focused: bool,
+    follow_cursor: bool,
+    scroll_to_end_on_blur: bool,
+) -> f32 {
+    let cursor_pad = 6.0_f32;
+    let max_scroll = (text_width + cursor_pad - viewport_width).max(0.0);
+    if max_scroll <= 0.0 {
+        return 0.0;
+    }
+    if !focused {
+        if scroll_to_end_on_blur && follow_cursor {
+            return max_scroll;
+        }
+        return current_scroll.clamp(0.0, max_scroll);
+    }
+    if !follow_cursor {
+        return current_scroll.clamp(0.0, max_scroll);
+    }
+    let mut next = current_scroll.clamp(0.0, max_scroll);
+    let margin = 12.0_f32.min(viewport_width * 0.2);
+    let visible_left = next + margin;
+    let visible_right = next + (viewport_width - margin).max(cursor_pad);
+    if cursor_x < visible_left {
+        next = (cursor_x - margin).max(0.0);
+    } else if cursor_x > visible_right {
+        next = (cursor_x + margin - viewport_width).min(max_scroll);
+    }
+    next.clamp(0.0, max_scroll)
 }
 
 /// 将相对于单段文本 `text` 的 UTF-16 偏移转换为合法的 UTF-8 字节偏移
@@ -673,5 +826,32 @@ mod tests {
         let pos = prefix.len() + rel2.start;
         assert_eq!(pos, content2.len());
         assert!(content2.is_char_boundary(pos));
+    }
+
+    #[test]
+    fn horizontal_scroll_follows_cursor_and_anchors_tail_on_blur() {
+        // 短文本永不偏移
+        assert_eq!(
+            compute_horizontal_scroll(0.0, 120.0, 200.0, 120.0, true, true, true),
+            0.0
+        );
+        // 地址栏失焦且开启末尾优先时，自动滚至最右端展示当前目录
+        assert_eq!(
+            compute_horizontal_scroll(0.0, 500.0, 200.0, 0.0, false, true, true),
+            306.0
+        );
+        // 失焦后用户手动滚轮左滑时保留手动位置
+        assert_eq!(
+            compute_horizontal_scroll(80.0, 500.0, 200.0, 500.0, false, false, true),
+            80.0
+        );
+        // 聚焦输入时，光标移到右侧超出可视区会自动右滚跟随
+        let scrolled_right = compute_horizontal_scroll(0.0, 500.0, 200.0, 480.0, true, true, false);
+        assert!((280.0..=306.0).contains(&scrolled_right));
+        // 光标按 Home 回到 0 时自动滚回左侧起点
+        assert_eq!(
+            compute_horizontal_scroll(scrolled_right, 500.0, 200.0, 0.0, true, true, false),
+            0.0
+        );
     }
 }

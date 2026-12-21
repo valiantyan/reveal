@@ -1,7 +1,26 @@
 use crate::model::entry::{SortSpec, display_dir_title};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
+
+/// 纯内存词法规范化路径（消除 `.` 与 `..`，零磁盘 I/O，严守 UI 线程不阻塞红线）
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    out
+}
 
 pub type TabId = u64;
 
@@ -38,6 +57,7 @@ pub enum TabKind {
 pub struct TabState {
     pub id: TabId,
     pub pinned: bool,
+    pub pinned_root: Option<PathBuf>,
     pub kind: TabKind,
     pub history: Vec<PathBuf>,
     pub history_index: usize,
@@ -53,6 +73,7 @@ impl TabState {
         Self {
             id,
             pinned: false,
+            pinned_root: None,
             kind: TabKind::Directory(path.clone()),
             history: vec![path],
             history_index: 0,
@@ -69,6 +90,7 @@ impl TabState {
         Self {
             id,
             pinned: false,
+            pinned_root: None,
             kind: TabKind::Search(search),
             history: vec![base],
             history_index: 0,
@@ -84,6 +106,7 @@ impl TabState {
         Self {
             id,
             pinned: false,
+            pinned_root: None,
             kind: TabKind::Bookmarks,
             history: vec![fallback_dir],
             history_index: 0,
@@ -99,6 +122,7 @@ impl TabState {
         Self {
             id,
             pinned: false,
+            pinned_root: None,
             kind: TabKind::Sessions,
             history: vec![fallback_dir],
             history_index: 0,
@@ -111,6 +135,9 @@ impl TabState {
     }
 
     pub fn title(&self) -> String {
+        if let Some(root) = self.pinned_root() {
+            return display_dir_title(root);
+        }
         match &self.kind {
             TabKind::Directory(path) => display_dir_title(path),
             TabKind::Search(s) => format!("搜: {}", s.query),
@@ -156,11 +183,70 @@ impl TabState {
         matches!(self.kind, TabKind::Directory(_))
     }
 
-    pub fn navigate(&mut self, next: PathBuf) {
+    pub fn is_pinned_directory(&self) -> bool {
+        self.pinned && self.pinned_root.is_some() && self.is_directory_tab()
+    }
+
+    pub fn pinned_root(&self) -> Option<&Path> {
+        if self.is_pinned_directory() {
+            self.pinned_root.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub fn allows_path(&self, target: &Path) -> bool {
+        let Some(root) = self.pinned_root() else {
+            return true;
+        };
+        normalize_lexical(target).starts_with(normalize_lexical(root))
+    }
+
+    pub fn pin_at_current_dir(&mut self) {
+        self.pinned = true;
+        if let TabKind::Directory(dir) = &self.kind {
+            let root = normalize_lexical(dir);
+            self.pinned_root = Some(root.clone());
+            self.history = vec![root];
+            self.history_index = 0;
+        } else {
+            self.pinned_root = None;
+        }
+    }
+
+    pub fn unpin(&mut self) {
+        self.pinned = false;
+        self.pinned_root = None;
+    }
+
+    /// 从持久化会话恢复固定状态（允许当前目录位于 pinned_root 内部任意子目录）
+    pub fn restore_pinned(&mut self, pinned: bool, saved_root: Option<PathBuf>) {
+        if !pinned {
+            self.unpin();
+            return;
+        }
+        self.pinned = true;
+        if let TabKind::Directory(cur) = &self.kind {
+            let cur_norm = normalize_lexical(cur);
+            let root = saved_root
+                .filter(|r| r.is_absolute())
+                .map(|r| normalize_lexical(&r))
+                .filter(|r| cur_norm.starts_with(r))
+                .unwrap_or(cur_norm);
+            self.pinned_root = Some(root);
+        } else {
+            self.pinned_root = None;
+        }
+    }
+
+    pub fn navigate(&mut self, next: PathBuf) -> bool {
+        if !self.allows_path(&next) {
+            return false;
+        }
         if let TabKind::Directory(cur) = &self.kind
             && *cur == next
         {
-            return;
+            return true;
         }
         // 从书签页/会话页/搜索页回到与当前历史节点相同的目录时不压入重复历史记录
         if self.history.get(self.history_index) != Some(&next) {
@@ -170,14 +256,32 @@ impl TabState {
         }
         self.kind = TabKind::Directory(next);
         self.clear_selection();
+        true
+    }
+
+    pub fn can_go_up(&self) -> bool {
+        if !self.is_directory_tab() {
+            return false;
+        }
+        self.current_dir()
+            .parent()
+            .is_some_and(|parent| self.allows_path(parent))
     }
 
     pub fn can_go_back(&self) -> bool {
         self.history_index > 0
+            && self
+                .history
+                .get(self.history_index - 1)
+                .is_some_and(|p| self.allows_path(p))
     }
 
     pub fn can_go_forward(&self) -> bool {
         self.history_index + 1 < self.history.len()
+            && self
+                .history
+                .get(self.history_index + 1)
+                .is_some_and(|p| self.allows_path(p))
     }
 
     pub fn go_back(&mut self) -> bool {
@@ -203,11 +307,13 @@ impl TabState {
     }
 
     pub fn go_up(&mut self) -> bool {
+        if !self.can_go_up() {
+            return false;
+        }
         let Some(parent) = self.current_dir().parent().map(PathBuf::from) else {
             return false;
         };
-        self.navigate(parent);
-        true
+        self.navigate(parent)
     }
 
     pub fn clear_selection(&mut self) {
@@ -353,13 +459,15 @@ impl TabBarModel {
         id
     }
 
-    /// 在会话管理页中修改指定标签页路径
+    /// 在会话管理页中修改指定标签页路径（固定标签页受保护禁止修改）
     pub fn update_tab_path(&mut self, id: TabId, path: PathBuf) -> bool {
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
             return false;
         };
-        tab.navigate(path);
-        true
+        if tab.pinned {
+            return false;
+        }
+        tab.navigate(path)
     }
 
     /// 在同组内（固定组/普通组）按偏移移动标签顺序
@@ -386,6 +494,7 @@ impl TabBarModel {
         self.next_id += 1;
         cloned.id = new_id;
         cloned.pinned = false;
+        cloned.pinned_root = None;
         let pos = (idx + 1).max(self.pinned_count()).min(self.tabs.len());
         self.tabs.insert(pos, cloned);
         self.active_id = new_id;
@@ -454,6 +563,7 @@ impl TabBarModel {
         self.next_id += 1;
         tab.id = id;
         tab.pinned = false;
+        tab.pinned_root = None;
         self.tabs.push(tab);
         self.active_id = id;
         Some(id)
@@ -461,7 +571,11 @@ impl TabBarModel {
 
     pub fn toggle_pin(&mut self, id: TabId) {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
-            tab.pinned = !tab.pinned;
+            if tab.pinned {
+                tab.unpin();
+            } else {
+                tab.pin_at_current_dir();
+            }
             self.normalize_pin_order();
         }
     }
@@ -602,5 +716,93 @@ mod tests {
         );
         // 不能把普通标签跨组移到固定标签位置
         assert!(!bar.move_tab_by_offset(reopened, -1));
+    }
+
+    #[test]
+    fn pinned_directory_sandbox_guards_navigation_history_and_title() {
+        let mut bar = TabBarModel::new(PathBuf::from("/Users/test/Desktop"), ViewMode::List);
+        let id = bar.active_id;
+        assert!(
+            bar.active_mut()
+                .navigate(PathBuf::from("/Users/test/Desktop/project"))
+        );
+        assert!(bar.active().can_go_back());
+
+        // 开启图钉：记录根目录、截断外部历史，后退与上级均禁用
+        bar.toggle_pin(id);
+        let tab = bar.active();
+        assert!(tab.is_pinned_directory());
+        assert_eq!(
+            tab.pinned_root(),
+            Some(Path::new("/Users/test/Desktop/project"))
+        );
+        assert!(!tab.can_go_back());
+        assert!(!tab.can_go_forward());
+        assert!(!tab.can_go_up());
+        assert_eq!(tab.title(), "project");
+
+        // 越界路径（父目录、兄弟目录、同前缀非子目录、含 .. 穿越）均被拒绝
+        assert!(!bar.active().allows_path(Path::new("/Users/test/Desktop")));
+        assert!(
+            !bar.active()
+                .allows_path(Path::new("/Users/test/Desktop/project_2"))
+        );
+        assert!(
+            !bar.active()
+                .allows_path(Path::new("/Users/test/Desktop/project/../other"))
+        );
+        assert!(
+            !bar.active_mut()
+                .navigate(PathBuf::from("/Users/test/Desktop"))
+        );
+        assert!(!bar.active_mut().go_up());
+
+        // 子目录内自由导航、后退、前进、上级，但标题始终固定为根目录名
+        assert!(
+            bar.active_mut()
+                .navigate(PathBuf::from("/Users/test/Desktop/project/src"))
+        );
+        assert!(
+            bar.active_mut()
+                .navigate(PathBuf::from("/Users/test/Desktop/project/src/ui"))
+        );
+        assert_eq!(bar.active().title(), "project");
+        assert!(bar.active().can_go_back());
+        assert!(bar.active().can_go_up());
+
+        assert!(bar.active_mut().go_up());
+        assert_eq!(
+            bar.active().current_dir(),
+            &PathBuf::from("/Users/test/Desktop/project/src")
+        );
+        assert!(bar.active_mut().go_up());
+        assert_eq!(
+            bar.active().current_dir(),
+            &PathBuf::from("/Users/test/Desktop/project")
+        );
+        // 到达根目录后不能继续向上
+        assert!(!bar.active().can_go_up());
+        assert!(!bar.active_mut().go_up());
+
+        // 固定标签页拒绝会话页改路径；复制标签不继承固定锁
+        assert!(!bar.update_tab_path(id, PathBuf::from("/tmp")));
+        let dup = bar.duplicate_tab(id).unwrap();
+        assert!(
+            !bar.tabs
+                .iter()
+                .find(|t| t.id == dup)
+                .unwrap()
+                .is_pinned_directory()
+        );
+
+        // 取消图钉后解锁所有导航
+        bar.activate(id);
+        bar.toggle_pin(id);
+        assert!(!bar.active().is_pinned_directory());
+        assert!(bar.active().can_go_up());
+        assert!(
+            bar.active_mut()
+                .navigate(PathBuf::from("/Users/test/Desktop"))
+        );
     }
 }

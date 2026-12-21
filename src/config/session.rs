@@ -21,6 +21,8 @@ pub struct PersistedTab {
     #[serde(default)]
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<TabKind>,
     #[serde(default)]
     pub view_mode: ViewMode,
@@ -76,6 +78,7 @@ impl WindowSession {
                         title: t.title(),
                         path,
                         pinned: t.pinned,
+                        pinned_root: t.pinned_root().map(|p| p.display().to_string()),
                         kind,
                         view_mode: t.view_mode,
                         updated_at: ts.clone(),
@@ -142,7 +145,8 @@ impl WindowSession {
                     }
                     _ => return None,
                 };
-                tab.pinned = pt.pinned;
+                let saved_root = pt.pinned_root.as_deref().map(parse_user_path);
+                tab.restore_pinned(pt.pinned, saved_root);
                 Some(tab)
             })
             .collect()
@@ -193,7 +197,9 @@ mod tests {
         let ses_file = dir.path().join("session.json");
         let existing_dir = dir.path().to_path_buf();
         let mut t1 = TabState::new_directory(1, existing_dir.clone(), ViewMode::Grid);
-        t1.pinned = true;
+        t1.pin_at_current_dir();
+        let sub_dir = existing_dir.join("sub");
+        assert!(t1.navigate(sub_dir.clone()));
         let t2 = TabState::new_bookmarks(2, existing_dir.clone(), ViewMode::List);
         let session = SessionState {
             windows: vec![WindowSession::from_tabs(&[t1, t2], 0)],
@@ -210,9 +216,14 @@ mod tests {
         assert_eq!(loaded_ses.windows.len(), 1);
         let restored = loaded_ses.windows[0].clone().into_tab_states();
         assert_eq!(restored.len(), 2);
-        assert!(restored[0].pinned);
+        assert!(restored[0].is_pinned_directory());
         assert_eq!(restored[0].view_mode, ViewMode::Grid);
-        assert_eq!(restored[0].current_dir(), &existing_dir);
+        assert_eq!(restored[0].current_dir(), &sub_dir);
+        assert_eq!(restored[0].pinned_root(), Some(existing_dir.as_path()));
+        assert_eq!(
+            restored[0].title(),
+            crate::model::entry::display_dir_title(&existing_dir)
+        );
         assert!(restored[1].is_bookmarks_tab());
     }
 
@@ -237,9 +248,26 @@ mod tests {
         let loaded = SessionState::load_strict_from(&ses_file).unwrap();
         let tabs = loaded.windows[0].clone().into_tab_states();
         assert_eq!(tabs.len(), 2);
-        assert!(tabs[0].pinned);
+        assert!(tabs[0].is_pinned_directory());
         assert_eq!(tabs[0].current_dir(), &PathBuf::from("/tmp"));
+        assert_eq!(tabs[0].pinned_root(), Some(Path::new("/tmp")));
         assert!(tabs[1].is_sessions_tab());
+
+        // 手改 session.json 使 path 越出 pinned_root 时安全回退以 path 为根目录
+        let mismatched = r#"{
+            "windows": [{
+                "active_index": 0,
+                "tabs": [
+                    { "path": "/var", "pinned": true, "pinned_root": "/tmp" }
+                ]
+            }]
+        }"#;
+        fs::write(&ses_file, mismatched).unwrap();
+        let loaded_mm = SessionState::load_strict_from(&ses_file).unwrap();
+        let mm_tabs = loaded_mm.windows[0].clone().into_tab_states();
+        assert_eq!(mm_tabs.len(), 1);
+        assert!(mm_tabs[0].is_pinned_directory());
+        assert_eq!(mm_tabs[0].pinned_root(), Some(Path::new("/var")));
 
         // 严格加载遇到语法错误必须返回 Err，绝不静默回退 .bak
         fs::write(&ses_file, "{ invalid").unwrap();

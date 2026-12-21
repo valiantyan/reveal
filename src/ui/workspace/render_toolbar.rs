@@ -5,7 +5,7 @@ use crate::ui::actions::{
     GoBack, GoForward, GoUp, OpenBookmarks, OpenSessions, ToggleBookmarkBar, ToggleHidden,
     ToggleSidebar, ToggleViewMode,
 };
-use crate::ui::components::{TOOLTIP_DELAY, icon_tooltip};
+use crate::ui::components::{TOOLTIP_DELAY, full_text_tooltip, icon_tooltip};
 use crate::ui::theme::ThemeColors;
 use gpui::{
     Context, Focusable, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled,
@@ -22,14 +22,29 @@ impl WorkspaceView {
         let tab = self.tab_bar.active();
         let can_back = tab.can_go_back();
         let can_fwd = tab.can_go_forward();
+        let can_up = tab.can_go_up();
         let view_mode = tab.view_mode;
         let is_dir_tab = tab.is_directory_tab();
+        let is_pinned_dir = tab.is_pinned_directory();
+        let pinned_root_name = tab
+            .pinned_root()
+            .map(crate::model::entry::display_dir_title);
         let is_bookmarks_tab = tab.is_bookmarks_tab();
         let is_sessions_tab = tab.is_sessions_tab();
         let current_dir = tab.current_dir().clone();
         let current_addr = tab.address_display();
-        let has_query = !self.search_input.read(cx).value().trim().is_empty();
-        let path_focused = self.path_input.read(cx).focus_handle(cx).is_focused(window);
+        let search_query = self.search_input.read(cx).value().to_string();
+        let has_query = !search_query.trim().is_empty();
+        let path_focused =
+            !is_pinned_dir && self.path_input.read(cx).focus_handle(cx).is_focused(window);
+        let search_focused = self
+            .search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let search_expanded = search_focused || has_query;
+        let path_overflowing = self.path_input.read(cx).is_overflowing();
+        let search_overflowing = has_query && self.search_input.read(cx).is_overflowing();
         let is_bookmarked = is_dir_tab
             && self
                 .services
@@ -66,8 +81,10 @@ impl WorkspaceView {
                 .child(self.render_sf_icon(symbol, tint, 19.5, fallback))
         };
 
-        let scope_is_global = self.search.scope == SearchScope::Global;
-        let (addr_sym, addr_tint) = if is_bookmarks_tab {
+        let scope_is_global = !is_pinned_dir && self.search.scope == SearchScope::Global;
+        let (addr_sym, addr_tint) = if is_pinned_dir {
+            ("lock.fill", colors.icon_muted_rgb)
+        } else if is_bookmarks_tab {
             ("star.fill", 0xf59e0b)
         } else if is_sessions_tab {
             ("clock.arrow.circlepath", colors.accent_rgb)
@@ -75,6 +92,7 @@ impl WorkspaceView {
             Self::sidebar_symbol_for_path(&current_dir, colors)
         };
         let addr_to_copy = current_addr.clone();
+        let addr_for_tip = current_addr.clone();
         let dir_to_bookmark = current_dir.clone();
 
         div()
@@ -131,22 +149,15 @@ impl WorkspaceView {
                             ),
                     )
                     .child(
-                        nav_btn(
-                            "btn-up",
-                            "chevron.up",
-                            "↑",
-                            is_dir_tab && current_dir.parent().is_some(),
-                            "上级目录",
-                            "⌫",
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, w, cx| this.on_go_up(&GoUp, w, cx)),
-                        ),
+                        nav_btn("btn-up", "chevron.up", "↑", can_up, "上级目录", "⌫")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, cx| this.on_go_up(&GoUp, w, cx)),
+                            ),
                     ),
             )
             .child(
-                // 浏览器式常驻绝对路径地址输入框（单击全选，回车直达，右侧内嵌复制与收藏星标）
+                // 浏览器式常驻绝对路径地址输入框（普通态单击全选/回车直达；固定目录态禁编辑并保持末尾可见与右侧复制/收藏）
                 div()
                     .id("address-bar")
                     .flex_1()
@@ -166,26 +177,55 @@ impl WorkspaceView {
                     .border_1()
                     .border_color(if path_focused {
                         colors.accent
+                    } else if is_pinned_dir {
+                        colors.border
                     } else {
                         colors.glass_border
                     })
                     .shadow(colors.pill_shadows())
                     .text_size(px(15.0))
                     .line_height(px(20.0))
-                    .cursor_text()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            let handle = this.path_input.read(cx).focus_handle(cx);
-                            if !handle.is_focused(window) {
-                                window.focus(&handle, cx);
-                                this.path_input.update(cx, |i, cx| i.select_all_text(cx));
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .child(self.render_sf_icon(addr_sym, addr_tint, 19.5, "/"))
+                    .when(is_pinned_dir, |d| {
+                        let root_label = pinned_root_name
+                            .clone()
+                            .unwrap_or_else(|| "当前目录".to_string());
+                        d.opacity(0.84).tooltip_show_delay(TOOLTIP_DELAY).tooltip(
+                            full_text_tooltip(
+                                format!("已固定在「{root_label}」· 地址栏已禁用"),
+                                addr_for_tip.clone(),
+                                colors,
+                            ),
+                        )
+                    })
+                    .when(!is_pinned_dir, |d| {
+                        d.cursor_text()
+                            .when(path_overflowing, |d| {
+                                d.tooltip_show_delay(TOOLTIP_DELAY)
+                                    .tooltip(full_text_tooltip(
+                                        "完整路径（支持横向滚动或单击编辑）",
+                                        addr_for_tip.clone(),
+                                        colors,
+                                    ))
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    let handle = this.path_input.read(cx).focus_handle(cx);
+                                    if !handle.is_focused(window) {
+                                        window.focus(&handle, cx);
+                                        this.path_input.update(cx, |i, cx| i.select_all_text(cx));
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                    })
+                    .child(self.render_sf_icon(
+                        addr_sym,
+                        addr_tint,
+                        if is_pinned_dir { 16.5 } else { 19.5 },
+                        if is_pinned_dir { "🔒" } else { "/" },
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -268,20 +308,37 @@ impl WorkspaceView {
             )
             .child(
                 div()
+                    .id("search-bar")
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .w(px(290.0))
+                    .w(px(if search_expanded { 360.0 } else { 290.0 }))
                     .min_w(px(210.0))
                     .h(px(38.0))
                     .px_2p5()
                     .rounded_full()
-                    .bg(colors.control_bg)
+                    .bg(if search_focused {
+                        colors.surface_bg
+                    } else {
+                        colors.control_bg
+                    })
                     .border_1()
-                    .border_color(colors.glass_border)
+                    .border_color(if search_focused {
+                        colors.accent
+                    } else {
+                        colors.glass_border
+                    })
                     .shadow(colors.pill_shadows())
                     .text_size(px(15.0))
                     .line_height(px(20.0))
+                    .when(search_overflowing, |d| {
+                        d.tooltip_show_delay(TOOLTIP_DELAY)
+                            .tooltip(full_text_tooltip(
+                                "完整搜索条件（支持横向滚动浏览）",
+                                search_query.clone(),
+                                colors,
+                            ))
+                    })
                     .child(self.render_sf_icon("magnifyingglass", colors.icon_muted_rgb, 18.0, "?"))
                     .child(
                         div()
@@ -297,23 +354,42 @@ impl WorkspaceView {
                                 d.bg(colors.glass_pill_gradient())
                                     .border_1()
                                     .border_color(colors.glass_border)
-                                    .text_color(colors.text_primary)
+                                    .text_color(if is_pinned_dir {
+                                        colors.text_muted
+                                    } else {
+                                        colors.text_primary
+                                    })
                             })
-                            .cursor_pointer()
+                            .when(is_pinned_dir, |d| d.opacity(0.65))
+                            .when(!is_pinned_dir, |d| d.cursor_pointer())
                             .whitespace_nowrap()
                             .tooltip_show_delay(TOOLTIP_DELAY)
                             .tooltip(icon_tooltip(
-                                if scope_is_global {
+                                if is_pinned_dir {
+                                    "当前标签已固定目录，仅支持当前目录搜索"
+                                } else if scope_is_global {
                                     "切换为搜索当前目录"
                                 } else {
                                     "切换为全局搜索"
                                 },
-                                Some(if scope_is_global { "⌘F" } else { "⌘⇧F" }),
+                                if is_pinned_dir {
+                                    None
+                                } else {
+                                    Some(if scope_is_global { "⌘F" } else { "⌘⇧F" })
+                                },
                                 colors,
                             ))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
+                                    if this.tab_bar.active().is_pinned_directory() {
+                                        this.show_toast(
+                                            "当前标签已固定目录，仅支持搜索当前目录",
+                                            false,
+                                            cx,
+                                        );
+                                        return;
+                                    }
                                     this.search.scope = match this.search.scope {
                                         SearchScope::Global => SearchScope::Folder,
                                         SearchScope::Folder => SearchScope::Global,

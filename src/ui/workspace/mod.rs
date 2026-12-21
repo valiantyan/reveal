@@ -284,9 +284,11 @@ impl WorkspaceView {
             })
             .unwrap_or_else(|| TabBarModel::new(default_dir, cfg.default_view));
 
-        let search_input = cx.new(|cx| TextInput::new("搜索文件 (支持 ext:rs / is:dir) ⌘F", cx));
+        let search_input = cx.new(|cx| TextInput::new("搜索文件 (⌘F)", cx));
         let path_input = cx.new(|cx| {
-            TextInput::new("输入绝对路径并按 Enter 跳转...", cx).with_select_all_on_click(true)
+            TextInput::new("输入绝对路径并按 Enter 跳转...", cx)
+                .with_select_all_on_click(true)
+                .with_scroll_to_end_on_blur(true)
         });
         let rename_input = cx.new(|cx| TextInput::new("输入新名称...", cx));
 
@@ -506,7 +508,7 @@ impl WorkspaceView {
 
         let path_focus_handle = path_input.read(cx).focus_handle(cx);
         subscriptions.push(cx.on_blur(&path_focus_handle, window, |this, window, cx| {
-            // 仅在窗口仍处于前台（用户点击本窗口其他区域）时还原地址栏，
+            // 仅在窗口仍处于前台（用户点击本窗口其他区域）时还原地址栏并回滚至路径末尾，
             // 避免临时切换其他 App 复制路径时清空未提交的输入
             if window.is_window_active() {
                 this.sync_address_bar(cx);
@@ -608,13 +610,16 @@ impl Render for WorkspaceView {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window);
+        let stale_path_focus = self.tab_bar.active().is_pinned_directory()
+            && self.path_input.read(cx).focus_handle(cx).is_focused(window);
         if (self.context_menu.is_some()
             || !self.conflict_queue.is_empty()
             || self.confirm_perm_delete.is_some()
             || stale_bm_focus
             || stale_ses_focus
             || stale_settings_focus
-            || stale_rename_focus)
+            || stale_rename_focus
+            || stale_path_focus)
             && !self.focus_handle.is_focused(window)
         {
             window.focus(&self.focus_handle, cx);

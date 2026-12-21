@@ -177,3 +177,61 @@ pub(crate) fn icon_tooltip(
         .into()
     }
 }
+
+struct FullTextTooltip {
+    title: SharedString,
+    body: SharedString,
+    colors: ThemeColors,
+}
+
+impl Render for FullTextTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().pt(px(14.0)).px_1().child(
+            div()
+                .max_w(px(560.0))
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .px_3()
+                .py_1p5()
+                .rounded(px(12.0))
+                .bg(self.colors.surface_bg)
+                .border_1()
+                .border_color(self.colors.glass_border_strong)
+                .shadow(self.colors.pill_shadows())
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .text_color(self.colors.text_muted)
+                        .child(self.title.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .line_height(px(18.0))
+                        .text_color(self.colors.text_primary)
+                        .child(self.body.clone()),
+                ),
+        )
+    }
+}
+
+pub(crate) fn full_text_tooltip(
+    title: impl Into<SharedString>,
+    body: impl Into<SharedString>,
+    colors: ThemeColors,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let title = title.into();
+    let body = body.into();
+    move |_window, cx| {
+        let title = title.clone();
+        let body = body.clone();
+        cx.new(move |_| FullTextTooltip {
+            title,
+            body,
+            colors,
+        })
+        .into()
+    }
+}

@@ -1,11 +1,11 @@
 use super::{WorkspaceView, is_browsable_dir};
 use crate::config::{SessionState, WindowSession, parse_user_path};
 use crate::macos::open_path;
-use crate::model::{TabBarModel, TabId, TabKind};
+use crate::model::{SearchScope, TabBarModel, TabId, TabKind};
 use crate::ui::actions::{OpenBookmarks, OpenSessions};
 use crate::ui::pages::{SessionPageSnapshot, SessionTabRow};
 use gpui::{Context, Window};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 impl WorkspaceView {
     /// 统一的关闭标签入口（⌘W / 中键 / × 按钮 / 会话管理页删除共用，避免状态清理漂移）
@@ -61,9 +61,37 @@ impl WorkspaceView {
 
     pub(crate) fn sync_address_bar(&mut self, cx: &mut Context<Self>) {
         let addr = self.tab_bar.active().address_display();
-        if self.path_input.read(cx).value() != addr {
-            self.path_input.update(cx, |i, cx| i.set_value(addr, cx));
+        let disabled = self.tab_bar.active().is_pinned_directory();
+        self.path_input.update(cx, |i, cx| {
+            i.set_disabled(disabled);
+            if i.value() != addr {
+                i.set_value(addr, cx);
+            } else {
+                i.reset_manual_scroll(cx);
+            }
+        });
+    }
+
+    pub(crate) fn ensure_within_pinned_root(
+        &mut self,
+        target: &Path,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.tab_bar.active().allows_path(target) {
+            return true;
         }
+        let root_name = self
+            .tab_bar
+            .active()
+            .pinned_root()
+            .map(crate::model::entry::display_dir_title)
+            .unwrap_or_else(|| "当前目录".to_string());
+        self.show_toast(
+            format!("当前标签已固定在「{root_name}」，禁止导航到目录外"),
+            false,
+            cx,
+        );
+        false
     }
 
     pub(crate) fn apply_pending_select(&mut self) {
@@ -84,6 +112,9 @@ impl WorkspaceView {
         self.renaming_path = None;
         self.context_menu = None;
         self.clear_search_results();
+        if self.tab_bar.active().is_pinned_directory() && self.search.scope == SearchScope::Global {
+            self.search.scope = SearchScope::Folder;
+        }
         self.sync_address_bar(cx);
         match self.tab_bar.active().kind.clone() {
             TabKind::Directory(dir) => {
@@ -127,7 +158,12 @@ impl WorkspaceView {
             let vm = self.tab_bar.active().view_mode;
             self.tab_bar.open_directory_tab(path, vm, true);
         } else {
-            self.tab_bar.active_mut().navigate(path);
+            if !self.ensure_within_pinned_root(&path, cx) {
+                return;
+            }
+            if !self.tab_bar.active_mut().navigate(path) {
+                return;
+            }
         }
         self.reload_active_tab(cx);
         self.sync_watched_dirs();
@@ -149,12 +185,35 @@ impl WorkspaceView {
             .find(|t| t.id == id)
             .is_some_and(|t| t.pinned);
         self.tab_bar.toggle_pin(id);
+        let is_active = self.tab_bar.active_id == id;
+        let now_pinned_dir = self
+            .tab_bar
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .is_some_and(|t| t.is_pinned_directory());
+        if is_active {
+            self.sync_address_bar(cx);
+            if now_pinned_dir && self.search.scope == SearchScope::Global {
+                self.search.scope = SearchScope::Folder;
+                let q = self.search_input.read(cx).value().to_string();
+                if !q.trim().is_empty() {
+                    self.trigger_search(q, cx);
+                }
+            }
+        }
         if let Err(err) = self.save_session() {
             self.show_toast(format!("写入 session.json 失败: {err}"), true, cx);
             return;
         }
         if was_pinned {
-            self.show_toast("已取消固定标签页，可正常关闭", false, cx);
+            self.show_toast("已取消固定，已解除目录锁定并可正常关闭", false, cx);
+        } else if now_pinned_dir {
+            self.show_toast(
+                "已固定文件夹，锁定当前目录范围并禁止关闭（点击图钉可取消）",
+                false,
+                cx,
+            );
         } else {
             self.show_toast(
                 "已固定标签页，禁止单独关闭（点击图钉可取消固定）",
@@ -170,6 +229,12 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.tab_bar.active().is_pinned_directory() {
+            self.sync_address_bar(cx);
+            window.focus(&self.focus_handle, cx);
+            self.show_toast("当前标签已固定目录，地址栏已禁用", false, cx);
+            return;
+        }
         let trimmed = raw.trim();
         if trimmed.eq_ignore_ascii_case("reveal://bookmarks") {
             self.on_open_bookmarks(&OpenBookmarks, window, cx);
@@ -294,6 +359,17 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .tab_bar
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .is_some_and(|t| t.pinned)
+        {
+            self.sessions_page.update(cx, |p, _| p.clear_editing());
+            self.show_toast("固定标签页受保护，取消固定后可修改路径", false, cx);
+            return;
+        }
         let path = parse_user_path(raw);
         if raw.is_empty() || !path.is_absolute() {
             self.show_toast("请输入以 / 或 ~ 开头的绝对路径", true, cx);
@@ -386,6 +462,9 @@ impl WorkspaceView {
         if !is_browsable_dir(&parent) {
             return;
         }
+        if !in_new_tab && !self.ensure_within_pinned_root(&parent, cx) {
+            return;
+        }
         self.pending_select_path = Some(file_path);
         if in_new_tab {
             let vm = self.tab_bar.active().view_mode;
@@ -398,8 +477,9 @@ impl WorkspaceView {
             window.focus(&self.focus_handle, cx);
             cx.notify();
             return;
-        } else {
-            self.tab_bar.active_mut().navigate(parent);
+        } else if !self.tab_bar.active_mut().navigate(parent) {
+            self.pending_select_path = None;
+            return;
         }
         self.reload_active_tab(cx);
         self.sync_watched_dirs();

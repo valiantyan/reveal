@@ -236,6 +236,10 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.tab_bar.active().is_pinned_directory() {
+            self.show_toast("当前标签已固定目录，仅支持搜索当前目录", false, cx);
+            return;
+        }
         self.focus_search(SearchScope::Global, window, cx);
     }
 
@@ -245,6 +249,11 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.tab_bar.active().is_pinned_directory() {
+            self.show_toast("当前标签已固定目录，地址栏已禁用", false, cx);
+            window.focus(&self.focus_handle, cx);
+            return;
+        }
         let cur = self.tab_bar.active().address_display();
         self.path_input.update(cx, |i, cx| {
             i.set_value(cur, cx);

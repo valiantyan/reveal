@@ -2,7 +2,7 @@ use super::{ContextMenuState, DragPreview, DraggedFiles, DraggedTab, WorkspaceVi
 use crate::fs::TransferOp;
 use crate::search::IndexStatus;
 use crate::ui::actions::{NewTab, OpenBookmarks, ReopenTab};
-use crate::ui::components::{TOOLTIP_DELAY, icon_tooltip, sf_icon};
+use crate::ui::components::{TOOLTIP_DELAY, full_text_tooltip, icon_tooltip, sf_icon};
 use crate::ui::theme::ThemeColors;
 use gpui::{
     AnyElement, BoxShadow, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
@@ -63,10 +63,12 @@ impl WorkspaceView {
                 let id = tab.id;
                 let is_active = id == active_id;
                 let is_pinned = tab.pinned;
+                let is_pinned_dir = tab.is_pinned_directory();
                 let is_search = tab.is_search_tab();
                 let is_bookmarks = tab.is_bookmarks_tab();
                 let is_sessions = tab.is_sessions_tab();
                 let title = SharedString::from(tab.title());
+                let tab_addr = tab.address_display();
                 let tab_dir = tab.current_dir().clone();
 
                 let text_col = if is_active {
@@ -127,6 +129,11 @@ impl WorkspaceView {
                     .line_height(px(20.0))
                     .text_color(text_col)
                     .cursor_pointer()
+                    .when(is_pinned_dir, |d| {
+                        let tip_title = format!("已固定目录「{}」", title.clone());
+                        d.tooltip_show_delay(TOOLTIP_DELAY)
+                            .tooltip(full_text_tooltip(tip_title, tab_addr.clone(), colors))
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
@@ -361,8 +368,12 @@ impl WorkspaceView {
             .filter(|b| b.show_in_bar)
             .cloned()
             .collect();
-        let active_dir = self.tab_bar.active().current_dir().clone();
-        let is_dir_tab = self.tab_bar.active().is_directory_tab();
+        let active_tab = self.tab_bar.active();
+        let active_dir = active_tab.current_dir().clone();
+        let is_dir_tab = active_tab.is_directory_tab();
+        let pinned_root_name = active_tab
+            .pinned_root()
+            .map(crate::model::entry::display_dir_title);
 
         let chips: Vec<AnyElement> = bar_items
             .into_iter()
@@ -371,6 +382,10 @@ impl WorkspaceView {
                 let path_left = bm.path.clone();
                 let path_mid = bm.path.clone();
                 let active = is_dir_tab && bm.path == active_dir;
+                let allowed = active_tab.allows_path(&bm.path);
+                let lock_tip = pinned_root_name
+                    .as_ref()
+                    .map(|root| format!("当前标签已固定在「{root}」，禁止跳转到目录外"));
                 div()
                     .id(("bm-bar-item", id))
                     .flex()
@@ -382,16 +397,28 @@ impl WorkspaceView {
                     .text_size(px(15.0))
                     .line_height(px(20.0))
                     .whitespace_nowrap()
-                    .cursor_pointer()
-                    .when(active, |d| {
-                        d.bg(colors.glass_pill_gradient())
+                    .when(!allowed, |d| {
+                        d.bg(gpui::transparent_black())
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .text_color(colors.text_muted)
+                            .opacity(0.42)
+                            .when_some(lock_tip, |d, tip| {
+                                d.tooltip_show_delay(TOOLTIP_DELAY)
+                                    .tooltip(icon_tooltip(tip, None, colors))
+                            })
+                    })
+                    .when(allowed && active, |d| {
+                        d.cursor_pointer()
+                            .bg(colors.glass_pill_gradient())
                             .border_1()
                             .border_color(colors.glass_border_strong)
                             .text_color(colors.text_primary)
                             .font_weight(gpui::FontWeight::MEDIUM)
                     })
-                    .when(!active, |d| {
-                        d.bg(gpui::transparent_black())
+                    .when(allowed && !active, |d| {
+                        d.cursor_pointer()
+                            .bg(gpui::transparent_black())
                             .border_1()
                             .border_color(gpui::transparent_black())
                             .text_color(colors.text_muted)
@@ -401,23 +428,25 @@ impl WorkspaceView {
                                     .text_color(colors.text_primary)
                             })
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                            this.open_bookmark_path(
-                                path_left.clone(),
-                                ev.modifiers.platform,
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Middle,
-                        cx.listener(move |this, _, window, cx| {
-                            this.open_bookmark_path(path_mid.clone(), true, window, cx);
-                        }),
-                    )
+                    .when(allowed, |d| {
+                        d.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                this.open_bookmark_path(
+                                    path_left.clone(),
+                                    ev.modifiers.platform,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_bookmark_path(path_mid.clone(), true, window, cx);
+                            }),
+                        )
+                    })
                     .child(self.render_sf_icon("star.fill", 0xf59e0b, 16.0, "★"))
                     .child(bm.title)
                     .into_any_element()
@@ -487,7 +516,11 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let favorites = self.services.config.read().favorites.clone();
-        let active_dir = self.tab_bar.active().current_dir().clone();
+        let active_tab = self.tab_bar.active();
+        let active_dir = active_tab.current_dir().clone();
+        let pinned_root_name = active_tab
+            .pinned_root()
+            .map(crate::model::entry::display_dir_title);
         let trash_dir = dirs::home_dir().map(|h| h.join(".Trash"));
 
         let render_item = |id_key: String,
@@ -496,10 +529,20 @@ impl WorkspaceView {
                            label: String,
                            path: PathBuf,
                            active: bool,
+                           allowed: bool,
                            is_trash: bool,
                            cx: &mut Context<Self>| {
             let drop_dir = path.clone();
-            let icon_tint = if active { colors.accent_rgb } else { tint_rgb };
+            let icon_tint = if !allowed {
+                colors.icon_muted_rgb
+            } else if active {
+                colors.accent_rgb
+            } else {
+                tint_rgb
+            };
+            let lock_tip = pinned_root_name
+                .as_ref()
+                .map(|root| format!("当前标签已固定在「{root}」，禁止跳转（仍支持拖入文件）"));
             div()
                 .id(SharedString::from(id_key))
                 .flex()
@@ -509,28 +552,42 @@ impl WorkspaceView {
                 .py_1p5()
                 .rounded(px(10.0))
                 .text_xs()
-                .when(active, |d| {
+                .when(!allowed, |d| {
+                    d.bg(gpui::transparent_black())
+                        .border_1()
+                        .border_color(gpui::transparent_black())
+                        .text_color(colors.text_muted)
+                        .opacity(0.42)
+                        .when_some(lock_tip, |d, tip| {
+                            d.tooltip_show_delay(TOOLTIP_DELAY)
+                                .tooltip(icon_tooltip(tip, None, colors))
+                        })
+                })
+                .when(allowed && active, |d| {
                     d.bg(colors.glass_pill_gradient())
                         .border_1()
                         .border_color(colors.glass_border_strong)
                         .shadow(colors.pill_shadows())
                         .text_color(colors.text_primary)
                         .font_weight(gpui::FontWeight::MEDIUM)
+                        .cursor_pointer()
                 })
-                .when(!active, |d| {
+                .when(allowed && !active, |d| {
                     d.bg(gpui::transparent_black())
                         .border_1()
                         .border_color(gpui::transparent_black())
                         .text_color(colors.text_muted)
                         .hover(|s| s.bg(colors.row_hover_bg).text_color(colors.text_primary))
+                        .cursor_pointer()
                 })
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                        this.navigate_to(path.clone(), ev.modifiers.platform, cx);
-                    }),
-                )
+                .when(allowed, |d| {
+                    d.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            this.navigate_to(path.clone(), ev.modifiers.platform, cx);
+                        }),
+                    )
+                })
                 .drag_over::<DraggedFiles>(move |style, _, _, _| {
                     style
                         .bg(colors.selection_bg)
@@ -567,8 +624,19 @@ impl WorkspaceView {
             .map(|(i, p)| {
                 let label = crate::model::entry::display_dir_title(&p);
                 let active = p == active_dir;
+                let allowed = active_tab.allows_path(&p);
                 let (sym, tint) = Self::sidebar_symbol_for_path(&p, colors);
-                render_item(format!("fav-{i}"), sym, tint, label, p, active, false, cx)
+                render_item(
+                    format!("fav-{i}"),
+                    sym,
+                    tint,
+                    label,
+                    p,
+                    active,
+                    allowed,
+                    false,
+                    cx,
+                )
             })
             .collect();
 
@@ -578,6 +646,7 @@ impl WorkspaceView {
             .enumerate()
             .map(|(i, v)| {
                 let active = v.path == active_dir;
+                let allowed = active_tab.allows_path(&v.path);
                 let sym = if v.name == "Macintosh HD" {
                     "internaldrive.fill"
                 } else {
@@ -590,6 +659,7 @@ impl WorkspaceView {
                     v.name.clone(),
                     v.path.clone(),
                     active,
+                    allowed,
                     false,
                     cx,
                 )
@@ -644,6 +714,7 @@ impl WorkspaceView {
                     .children(vol_els)
                     .when_some(trash_dir, |d, tpath| {
                         let active = tpath == active_dir;
+                        let allowed = active_tab.allows_path(&tpath);
                         d.child(render_item(
                             "sidebar-trash".into(),
                             "trash.fill",
@@ -651,6 +722,7 @@ impl WorkspaceView {
                             "废纸篓".into(),
                             tpath,
                             active,
+                            allowed,
                             true,
                             cx,
                         ))
