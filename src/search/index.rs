@@ -896,7 +896,7 @@ impl GlobalIndex {
             return false;
         }
         let count = new_data.entries.len();
-        let saved_ok = save_snapshot_data(&self.cache_path, &new_data, gen_id).is_ok();
+        let saved_ok = save_snapshot_data(&self.cache_path, &new_data).is_ok();
         if self.rebuild_gen.load(Ordering::SeqCst) != gen_id {
             return false;
         }
@@ -993,12 +993,11 @@ impl GlobalIndex {
         };
 
         if is_dirty {
-            let save_gen = self.rebuild_gen.load(Ordering::SeqCst);
             let guard = self.state.read();
             let Some(data) = guard.data.as_ref() else {
                 return false;
             };
-            if save_snapshot_data(&self.cache_path, data, save_gen).is_err() {
+            if save_snapshot_data(&self.cache_path, data).is_err() {
                 // 回写失败时放弃释放，避免丢弃热态增量改动
                 return false;
             }
@@ -1020,6 +1019,35 @@ impl GlobalIndex {
         let evicted = dropped.is_some();
         drop(dropped);
         evicted
+    }
+
+    /// 应用退出前若热态索引存在未落盘的增量变动，快速原子回写 RVL3（未加载或干净时零开销直接返回）
+    pub fn flush_if_dirty(&self) -> bool {
+        {
+            let guard = self.state.read();
+            if guard.data.is_none() || !guard.dirty {
+                return false;
+            }
+        }
+        let _io = self.io_lock.lock();
+        let snap_dirty_gen = {
+            let guard = self.state.read();
+            let Some(data) = guard.data.as_ref() else {
+                return false;
+            };
+            if !guard.dirty {
+                return false;
+            }
+            if save_snapshot_data(&self.cache_path, data).is_err() {
+                return false;
+            }
+            guard.dirty_gen
+        };
+        let mut guard = self.state.write();
+        if guard.dirty_gen == snap_dirty_gen {
+            guard.dirty = false;
+        }
+        true
     }
 
     fn start_idle_reaper(self: &Arc<Self>) {
@@ -1655,8 +1683,10 @@ fn read_u64_le<R: Read>(r: &mut R) -> Result<u64> {
     Ok(u64::from_le_bytes(b))
 }
 
+static SNAPSHOT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// 流式列式写入 RVL3 压缩快照：20B 未压缩头 + fast deflate 流，磁盘占用缩减 95%
-fn save_snapshot_data(path: &Path, data: &IndexData, gen_id: u64) -> Result<()> {
+fn save_snapshot_data(path: &Path, data: &IndexData) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -1665,7 +1695,8 @@ fn save_snapshot_data(path: &Path, data: &IndexData, gen_id: u64) -> Result<()> 
     let name_arena_len = u32::try_from(data.name_arena.len())
         .map_err(|_| anyhow::anyhow!("名称池体积超出 RVL3 上限"))?;
 
-    let tmp = path.with_extension(format!("bin.{gen_id}.tmp"));
+    let seq = SNAPSHOT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("bin.{}.{seq}.tmp", std::process::id()));
     let file = File::create(&tmp)?;
     let mut raw_w = BufWriter::with_capacity(64 * 1024, file);
     raw_w.write_all(SNAPSHOT_MAGIC)?;
@@ -2077,7 +2108,7 @@ mod tests {
         );
         drop(interner);
 
-        save_snapshot_data(&cache_file, &data, 1).unwrap();
+        save_snapshot_data(&cache_file, &data).unwrap();
         let loaded = load_snapshot_data(&cache_file).unwrap();
         assert_eq!(loaded.entries.len(), 3);
         let idx = loaded.find_idx(b"/Users/demo/archive.tar").unwrap();
@@ -2134,13 +2165,27 @@ mod tests {
         assert!(idx2.is_loaded());
         assert_eq!(res.hits.len(), 1);
 
-        // 3) 闲置回收前若存在脏变动应自动持久化 RVL3 并释放堆内存
+        // 3) 退出前主动 flush_if_dirty 应持久化热态脏变动但不卸载内存，再次调用返回 false
+        assert!(idx2.flush_if_dirty());
+        assert!(!idx2.flush_if_dirty());
+        assert!(idx2.is_loaded());
+        let after_flush = load_snapshot_data(&cache_file).unwrap();
+        assert_eq!(after_flush.entries.len(), 2);
+
+        // 4) 闲置回收前若存在新脏变动应自动持久化 RVL3 并释放堆内存
+        let gamma = root.join("gamma_evict.rs");
+        std::fs::write(&gamma, "fn g() {}").unwrap();
+        idx2.upsert_path(&gamma);
         assert!(idx2.evict_if_idle(Duration::ZERO));
         assert!(!idx2.is_loaded());
+        assert!(
+            !idx2.flush_if_dirty(),
+            "未加载状态下 flush 应零开销直接跳过"
+        );
         let reloaded = load_snapshot_data(&cache_file).unwrap();
-        assert_eq!(reloaded.entries.len(), 2);
+        assert_eq!(reloaded.entries.len(), 3);
 
-        // 4) 遇到旧版 RVL2 魔数文件时自动触发重建覆盖为 RVL3
+        // 5) 遇到旧版 RVL2 魔数文件时自动触发重建覆盖为 RVL3
         std::fs::write(&cache_file, b"RVL2_legacy_payload_0000").unwrap();
         let idx3 = GlobalIndex::new(vec![root], Vec::new(), cache_file.clone());
         idx3.start();
@@ -2157,7 +2202,7 @@ mod tests {
             !idx3.is_loaded(),
             "后台自动重建落盘后若仍闲置应直接释放内存"
         );
-        assert_eq!(idx3.entry_count(), 2);
+        assert_eq!(idx3.entry_count(), 3);
     }
 
     #[test]
@@ -2341,7 +2386,7 @@ mod tests {
             let raw = build_synthetic_data(n);
 
             let t_save = Instant::now();
-            save_snapshot_data(&cache_file, &raw, 1).unwrap();
+            save_snapshot_data(&cache_file, &raw).unwrap();
             let save_ms = t_save.elapsed().as_secs_f64() * 1000.0;
             let file_mb = std::fs::metadata(&cache_file).unwrap().len() as f64 / (1024.0 * 1024.0);
             drop(raw);
