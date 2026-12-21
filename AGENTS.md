@@ -5,11 +5,13 @@ Reveal 是基于 Rust 2024 + GPUI 0.3 构建的 macOS 原生文件管理器。
 ## 常用命令
 - 全量门禁（提交前必跑）：`./scripts/check.sh`（`bash -n` + `rustfmt --check` + `clippy -D warnings` + `cargo test`）
 - 打包签名 Release App：`./scripts/bundle_macos.sh`
+- 正式打包 macOS arm64 `.dmg`（仅限干净 `main` 分支）：`./scripts/package_dmg.sh`
 
 ## 全局红线（始终生效）
 1. 提交前必须通过 `./scripts/check.sh`（退出码为 0）。
 2. 严禁在 UI 主线程执行同步磁盘 I/O 或递归扫描。
 3. 严禁破坏既有 JSON（`config`/`session`/`bookmarks`）或 `RVL2` 索引缓存的向后兼容。
+4. 所有正式 `.dmg` 安装包编译打包与发版必须在已合并且干净的 `main` 分支执行，禁止在特性分支直接打包发布。
 
 ## 按需加载专题规范（Progressive Disclosure）
 
