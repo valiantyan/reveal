@@ -150,7 +150,7 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub(super) fn on_paste_files(
+    pub(crate) fn on_paste_files(
         &mut self,
         _: &PasteFiles,
         _: &mut Window,

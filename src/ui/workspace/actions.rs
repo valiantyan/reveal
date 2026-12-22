@@ -196,7 +196,7 @@ impl WorkspaceView {
         });
     }
 
-    pub(super) fn on_new_folder(
+    pub(crate) fn on_new_folder(
         &mut self,
         _: &NewFolder,
         window: &mut Window,

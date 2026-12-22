@@ -115,6 +115,10 @@ pub(crate) enum ContextMenuState {
         is_browsable_dir: bool,
         position: Point<Pixels>,
     },
+    Directory {
+        dir: PathBuf,
+        position: Point<Pixels>,
+    },
 }
 
 struct DirLoadError {
@@ -868,6 +872,12 @@ impl Render for WorkspaceView {
                             .border_color(colors.glass_border)
                             .shadow(colors.panel_shadows())
                             .overflow_hidden()
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, ev, window, cx| {
+                                    this.handle_directory_right_click(ev, window, cx);
+                                }),
+                            )
                             .when_some(search_banner, |d, b| d.child(b))
                             .child(main_content),
                     ),
