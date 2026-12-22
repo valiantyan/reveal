@@ -1,6 +1,6 @@
 use crate::fs::{ConflictAction, ConflictResolution, TransferOp, delete_permanently};
 use crate::macos::{open_in_terminal, reveal_in_finder};
-use crate::ui::actions::{CopyFiles, CutFiles, TrashSelected};
+use crate::ui::actions::{CopyFiles, CutFiles, NewFolder, PasteFiles, TrashSelected};
 use crate::ui::theme::ThemeColors;
 use crate::ui::workspace::{ContextMenuState, WorkspaceView};
 use gpui::{
@@ -394,6 +394,64 @@ impl WorkspaceView {
                         )
                         .into_any_element(),
                 );
+                (position, list)
+            }
+            ContextMenuState::Directory { dir, position } => {
+                let d_copy = dir.clone();
+                let d_term = dir.clone();
+                let d_finder = dir;
+                let list = vec![
+                    menu_btn("dm-new-folder", "新建文件夹 (⌘⇧N)", false)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, w, cx| {
+                                this.context_menu = None;
+                                this.on_new_folder(&NewFolder, w, cx);
+                            }),
+                        )
+                        .into_any_element(),
+                    menu_btn("dm-paste", "粘贴 (⌘V)", false)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, w, cx| {
+                                this.context_menu = None;
+                                this.on_paste_files(&PasteFiles, w, cx);
+                            }),
+                        )
+                        .into_any_element(),
+                    menu_btn("dm-copypath", "复制当前路径", false)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    d_copy.display().to_string(),
+                                ));
+                                this.show_toast("已复制当前绝对路径", false, cx);
+                            }),
+                        )
+                        .into_any_element(),
+                    menu_btn("dm-term", "在终端中打开", false)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                open_in_terminal(&d_term);
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element(),
+                    menu_btn("dm-finder", "在 Finder 中显示", false)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                reveal_in_finder(&d_finder);
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element(),
+                ];
                 (position, list)
             }
         };

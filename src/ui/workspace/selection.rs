@@ -4,6 +4,14 @@ use gpui::{ClickEvent, Context, MouseDownEvent, Window};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+pub(super) fn can_open_directory_context_menu(
+    is_directory_tab: bool,
+    has_search_results: bool,
+    has_load_error: bool,
+) -> bool {
+    is_directory_tab && !has_search_results && !has_load_error
+}
+
 pub(super) fn selection_range_bounds(
     anchor: Option<usize>,
     target: usize,
@@ -215,6 +223,33 @@ impl WorkspaceView {
         }
     }
 
+    pub(super) fn can_open_directory_context_menu(&self) -> bool {
+        can_open_directory_context_menu(
+            self.tab_bar.active().is_directory_tab(),
+            self.search.results.is_some(),
+            self.load_error.is_some(),
+        )
+    }
+
+    pub(super) fn handle_directory_right_click(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_open_directory_context_menu() {
+            return;
+        }
+        self.renaming_path = None;
+        window.focus(&self.focus_handle, cx);
+        let dir = self.tab_bar.active().current_dir().clone();
+        self.context_menu = Some(ContextMenuState::Directory {
+            dir,
+            position: ev.position,
+        });
+        cx.notify();
+    }
+
     pub(super) fn handle_entry_right_click(
         &mut self,
         idx: usize,
@@ -276,6 +311,15 @@ mod tests {
         assert_eq!(compute_stepped_index(Some(4), 5, 1), Some(4));
         assert_eq!(compute_stepped_index(Some(2), 5, 1), Some(3));
         assert_eq!(compute_stepped_index(Some(2), 5, -1), Some(1));
+    }
+
+    #[test]
+    fn can_open_directory_context_menu_requires_loaded_directory_without_search() {
+        assert!(can_open_directory_context_menu(true, false, false));
+        assert!(!can_open_directory_context_menu(false, false, false));
+        assert!(!can_open_directory_context_menu(true, true, false));
+        assert!(!can_open_directory_context_menu(true, false, true));
+        assert!(!can_open_directory_context_menu(false, true, true));
     }
 
     #[test]

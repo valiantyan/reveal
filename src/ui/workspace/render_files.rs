@@ -246,16 +246,22 @@ impl WorkspaceView {
                 self.render_empty_or_error_state(colors, cx)
             } else {
                 let cut_paths = Arc::new(self.services.clipboard.cut_paths_snapshot());
+                let has_trailing_space = self.can_open_directory_context_menu();
+                let list_rows = item_count + usize::from(has_trailing_space);
                 uniform_list(
                     "file-list",
-                    item_count,
+                    list_rows,
                     cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                        let entries =
-                            this.visible_slice_cloned(range.start, range.end - range.start);
+                        let entry_end = range.end.min(item_count);
+                        let entries = if range.start < entry_end {
+                            this.visible_slice_cloned(range.start, entry_end - range.start)
+                        } else {
+                            Vec::new()
+                        };
                         // 整批仅计算一次多选拖拽列表，用 Arc 共享避免大目录全选时逐行克隆 Vec
                         let shared_selected = Arc::new(this.selected_drag_items());
 
-                        let mut rows = Vec::with_capacity(entries.len());
+                        let mut rows = Vec::with_capacity(range.end - range.start);
                         for (offset, entry) in entries.into_iter().enumerate() {
                             let idx = range.start + offset;
                             let path = entry.path.clone();
@@ -398,6 +404,7 @@ impl WorkspaceView {
                                 .on_mouse_down(
                                     MouseButton::Right,
                                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
                                         this.handle_entry_right_click(
                                             idx,
                                             p_rclick.clone(),
@@ -436,6 +443,9 @@ impl WorkspaceView {
 
                             rows.push(row);
                         }
+                        if has_trailing_space && range.end > item_count {
+                            rows.push(div().id("list-trailing-space").w_full().h(px(34.0)));
+                        }
                         rows
                     }),
                 )
@@ -464,18 +474,31 @@ impl WorkspaceView {
         let row_count = count.div_ceil(cols);
 
         let cut_paths = Arc::new(self.services.clipboard.cut_paths_snapshot());
+        let has_trailing_space = self.can_open_directory_context_menu();
+        let grid_rows = row_count + usize::from(has_trailing_space);
         uniform_list(
             "file-grid",
-            row_count,
+            grid_rows,
             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                 // 仅按当前可见行范围切片克隆，确保大目录下网格视图保持 O(可见项) 虚拟滚动
-                let slice_start = range.start * cols;
-                let slice_len = (range.end - range.start) * cols;
-                let visible_slice = this.visible_slice_cloned(slice_start, slice_len);
+                let data_end = range.end.min(row_count);
+                let visible_slice = if range.start < data_end {
+                    let slice_start = range.start * cols;
+                    let slice_len = (data_end - range.start) * cols;
+                    this.visible_slice_cloned(slice_start, slice_len)
+                } else {
+                    Vec::new()
+                };
                 let shared_selected = Arc::new(this.selected_drag_items());
                 let mut rows = Vec::with_capacity(range.end - range.start);
 
                 for (rel_row, row_idx) in range.enumerate() {
+                    if row_idx >= row_count {
+                        if has_trailing_space {
+                            rows.push(div().w_full().h(px(128.0)));
+                        }
+                        continue;
+                    }
                     let local_start = rel_row * cols;
                     if local_start >= visible_slice.len() {
                         break;
@@ -541,6 +564,7 @@ impl WorkspaceView {
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
                                     this.handle_entry_right_click(
                                         idx,
                                         p_rclick.clone(),
