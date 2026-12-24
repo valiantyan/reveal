@@ -2,6 +2,11 @@
 
 本文件记录 Reveal 每个正式版本的变更内容，同时作为 `.github/workflows/release.yml` 自动生成 GitHub Release 更新说明的唯一权威数据源。每个版本章节必须使用二级标题 `## vX.Y.Z`。
 
+## v1.1.6
+
+### 视觉与体验优化
+- **重绘 macOS 原生液态玻璃桌面图标（`AppIcon.icns`）**：采用三层半透明 Liquid Glass 叠层标签文件夹搭配居中拉丝精工银钛大写字母 `R` 的全新视觉设计，统一按 macOS 标准连续圆角（Squircle）与原生 Dock 阴影生成全尺寸 `16×16` 至 `512×512@2x` 图标集，并同步更新 `README.md` 展示图 `docs/screenshots/app-icon.png`。
+
 ## v1.1.5
 
 ### 问题修复
