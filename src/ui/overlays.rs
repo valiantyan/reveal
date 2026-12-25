@@ -313,6 +313,22 @@ impl WorkspaceView {
                     );
                     list.push(
                         menu_btn_dyn(
+                            "em-compress-multi",
+                            SharedString::from(format!("压缩 {selected_count} 个项目")),
+                            false,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                let paths = this.selected_paths();
+                                this.compress_paths_async(paths, cx);
+                            }),
+                        )
+                        .into_any_element(),
+                    );
+                    list.push(
+                        menu_btn_dyn(
                             "em-copypath",
                             SharedString::from(format!("复制 {selected_count} 个路径")),
                             false,
@@ -442,6 +458,18 @@ impl WorkspaceView {
                                 cx.listener(|this, _, w, cx| {
                                     this.context_menu = None;
                                     this.on_cut_files(&CutFiles, w, cx);
+                                }),
+                            )
+                            .into_any_element(),
+                    );
+                    let p_compress = path.clone();
+                    list.push(
+                        menu_btn("em-compress", "压缩", false)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.compress_paths_async(vec![p_compress.clone()], cx);
                                 }),
                             )
                             .into_any_element(),
