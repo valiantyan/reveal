@@ -1,5 +1,5 @@
 use super::WorkspaceView;
-use crate::fs::{TransferOp, move_to_trash, rename_entry};
+use crate::fs::{TransferOp, compress_paths, move_to_trash, rename_entry};
 use crate::macos::ClipboardIntent;
 use crate::ui::actions::{
     CopyFiles, CutFiles, MovePasteFiles, PasteFiles, PermanentDeleteSelected, TrashSelected,
@@ -166,6 +166,64 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.paste_with_mode(true, cx);
+    }
+
+    pub(crate) fn compress_paths_async(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let first_parent = paths[0].parent().map(PathBuf::from);
+        let same_parent =
+            first_parent.is_some() && paths.iter().all(|p| p.parent() == first_parent.as_deref());
+        let Some(dest_dir) = (if same_parent {
+            first_parent
+        } else if self.tab_bar.active().is_directory_tab() {
+            Some(self.tab_bar.active().current_dir().clone())
+        } else {
+            first_parent
+        }) else {
+            self.show_toast("无法确定压缩输出目录", true, cx);
+            return;
+        };
+
+        let n = paths.len();
+        let pending_msg = if n == 1 {
+            let name = paths[0]
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            format!("正在压缩 {name}...")
+        } else {
+            format!("正在压缩 {n} 个项目...")
+        };
+        self.show_toast(pending_msg, false, cx);
+
+        let index = Arc::clone(&self.services.index);
+        let origin_tab_id = self.tab_bar.active_id;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let archive = compress_paths(&paths, &dest_dir)?;
+                    index.upsert_path(&archive);
+                    Ok::<PathBuf, anyhow::Error>(archive)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(archive) => {
+                    if this.tab_bar.active_id == origin_tab_id {
+                        this.refresh_after_mutation(cx);
+                    }
+                    let name = archive
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "归档.zip".to_string());
+                    this.show_toast(format!("已压缩为 {name}"), false, cx);
+                }
+                Err(e) => this.show_toast(e.to_string(), true, cx),
+            });
+        })
+        .detach();
     }
 
     pub(super) fn trash_paths_async(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
