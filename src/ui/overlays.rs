@@ -1,11 +1,13 @@
 use crate::fs::{ConflictAction, ConflictResolution, TransferOp, delete_permanently};
 use crate::macos::{open_in_terminal, reveal_in_finder};
-use crate::ui::actions::{CopyFiles, CutFiles, NewFolder, PasteFiles, TrashSelected};
+use crate::ui::actions::{
+    CopyFiles, CutFiles, NewFolder, PasteFiles, PermanentDeleteSelected, TrashSelected,
+};
 use crate::ui::theme::ThemeColors;
 use crate::ui::workspace::{ContextMenuState, WorkspaceView};
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    Point, Styled, Window, div, px,
+    Point, SharedString, Styled, Window, div, px,
 };
 
 impl WorkspaceView {
@@ -121,6 +123,22 @@ impl WorkspaceView {
     ) -> Option<AnyElement> {
         let menu = self.context_menu.clone()?;
         let menu_btn = |id: &'static str, label: &'static str, danger: bool| {
+            div()
+                .id(id)
+                .px_3()
+                .py_1p5()
+                .rounded_md()
+                .text_xs()
+                .text_color(if danger {
+                    colors.danger
+                } else {
+                    colors.text_primary
+                })
+                .hover(|s| s.bg(colors.row_hover_bg))
+                .cursor_pointer()
+                .child(label)
+        };
+        let menu_btn_dyn = |id: &'static str, label: SharedString, danger: bool| {
             div()
                 .id(id)
                 .px_3()
@@ -260,68 +278,15 @@ impl WorkspaceView {
                 is_browsable_dir,
                 position,
             } => {
+                let selected_count = self.tab_bar.active().selected.len();
                 let mut list = Vec::new();
-                let p1 = path.clone();
-                list.push(
-                    menu_btn("em-open", "打开 (Enter)", false)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                this.navigate_to(p1.clone(), false, cx);
-                            }),
-                        )
-                        .into_any_element(),
-                );
-                if is_browsable_dir {
-                    let p2 = path.clone();
+                if selected_count > 1 {
                     list.push(
-                        menu_btn("em-newtab", "在新标签页打开", false)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.context_menu = None;
-                                    this.navigate_to(p2.clone(), true, cx);
-                                }),
-                            )
-                            .into_any_element(),
-                    );
-                    let p_bm = path.clone();
-                    let is_bm = self.services.bookmarks.read().find_by_path(&path).is_some();
-                    list.push(
-                        menu_btn(
-                            "em-bookmark",
-                            if is_bm {
-                                "从收藏夹移除"
-                            } else {
-                                "添加到收藏夹"
-                            },
+                        menu_btn_dyn(
+                            "em-copy",
+                            SharedString::from(format!("复制 {selected_count} 个项目 (⌘C)")),
                             false,
                         )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                this.toggle_bookmark_path(p_bm.clone(), cx);
-                            }),
-                        )
-                        .into_any_element(),
-                    );
-                }
-                let p3 = path.clone();
-                list.push(
-                    menu_btn("em-rename", "重命名 (F2)", false)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                this.context_menu = None;
-                                this.start_rename(p3.clone(), window, cx);
-                            }),
-                        )
-                        .into_any_element(),
-                );
-                list.push(
-                    menu_btn("em-copy", "复制 (⌘C)", false)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, w, cx| {
@@ -330,9 +295,13 @@ impl WorkspaceView {
                             }),
                         )
                         .into_any_element(),
-                );
-                list.push(
-                    menu_btn("em-cut", "剪切 (⌘X)", false)
+                    );
+                    list.push(
+                        menu_btn_dyn(
+                            "em-cut",
+                            SharedString::from(format!("剪切 {selected_count} 个项目 (⌘X)")),
+                            false,
+                        )
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, w, cx| {
@@ -341,50 +310,36 @@ impl WorkspaceView {
                             }),
                         )
                         .into_any_element(),
-                );
-                let p4 = path.clone();
-                list.push(
-                    menu_btn("em-copypath", "复制完整路径", false)
+                    );
+                    list.push(
+                        menu_btn_dyn(
+                            "em-copypath",
+                            SharedString::from(format!("复制 {selected_count} 个路径")),
+                            false,
+                        )
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
+                            cx.listener(|this, _, _, cx| {
                                 this.context_menu = None;
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                    p4.display().to_string(),
-                                ));
-                                this.show_toast("已复制完整路径", false, cx);
+                                let paths = this.selected_paths();
+                                let n = paths.len();
+                                let joined = paths
+                                    .iter()
+                                    .map(|p| p.display().to_string())
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(joined));
+                                this.show_toast(format!("已复制 {n} 个完整路径"), false, cx);
                             }),
                         )
                         .into_any_element(),
-                );
-                let p5 = path.clone();
-                list.push(
-                    menu_btn("em-term", "在终端中打开", false)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                open_in_terminal(&p5);
-                                cx.notify();
-                            }),
+                    );
+                    list.push(
+                        menu_btn_dyn(
+                            "em-trash",
+                            SharedString::from(format!("移入废纸篓 ({selected_count} 项) (⌘⌫)")),
+                            true,
                         )
-                        .into_any_element(),
-                );
-                let p6 = path.clone();
-                list.push(
-                    menu_btn("em-finder", "在 Finder 中显示", false)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                reveal_in_finder(&p6);
-                                cx.notify();
-                            }),
-                        )
-                        .into_any_element(),
-                );
-                list.push(
-                    menu_btn("em-trash", "移入废纸篓 (⌘⌫)", true)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, w, cx| {
@@ -393,7 +348,157 @@ impl WorkspaceView {
                             }),
                         )
                         .into_any_element(),
-                );
+                    );
+                    list.push(
+                        menu_btn_dyn(
+                            "em-perm-delete",
+                            SharedString::from(format!("永久删除 ({selected_count} 项) (⌥⌘⌫)")),
+                            true,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, w, cx| {
+                                this.context_menu = None;
+                                this.on_permanent_delete(&PermanentDeleteSelected, w, cx);
+                            }),
+                        )
+                        .into_any_element(),
+                    );
+                } else {
+                    let p1 = path.clone();
+                    list.push(
+                        menu_btn("em-open", "打开 (Enter)", false)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.navigate_to(p1.clone(), false, cx);
+                                }),
+                            )
+                            .into_any_element(),
+                    );
+                    if is_browsable_dir {
+                        let p2 = path.clone();
+                        list.push(
+                            menu_btn("em-newtab", "在新标签页打开", false)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.context_menu = None;
+                                        this.navigate_to(p2.clone(), true, cx);
+                                    }),
+                                )
+                                .into_any_element(),
+                        );
+                        let p_bm = path.clone();
+                        let is_bm = self.services.bookmarks.read().find_by_path(&path).is_some();
+                        list.push(
+                            menu_btn(
+                                "em-bookmark",
+                                if is_bm {
+                                    "从收藏夹移除"
+                                } else {
+                                    "添加到收藏夹"
+                                },
+                                false,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.toggle_bookmark_path(p_bm.clone(), cx);
+                                }),
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                    let p3 = path.clone();
+                    list.push(
+                        menu_btn("em-rename", "重命名 (F2)", false)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.context_menu = None;
+                                    this.start_rename(p3.clone(), window, cx);
+                                }),
+                            )
+                            .into_any_element(),
+                    );
+                    list.push(
+                        menu_btn("em-copy", "复制 (⌘C)", false)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, cx| {
+                                    this.context_menu = None;
+                                    this.on_copy_files(&CopyFiles, w, cx);
+                                }),
+                            )
+                            .into_any_element(),
+                    );
+                    list.push(
+                        menu_btn("em-cut", "剪切 (⌘X)", false)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, cx| {
+                                    this.context_menu = None;
+                                    this.on_cut_files(&CutFiles, w, cx);
+                                }),
+                            )
+                            .into_any_element(),
+                    );
+                    let p4 = path.clone();
+                    list.push(
+                        menu_btn("em-copypath", "复制完整路径", false)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        p4.display().to_string(),
+                                    ));
+                                    this.show_toast("已复制完整路径", false, cx);
+                                }),
+                            )
+                            .into_any_element(),
+                    );
+                    let p5 = path.clone();
+                    list.push(
+                        menu_btn("em-term", "在终端中打开", false)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    open_in_terminal(&p5);
+                                    cx.notify();
+                                }),
+                            )
+                            .into_any_element(),
+                    );
+                    let p6 = path.clone();
+                    list.push(
+                        menu_btn("em-finder", "在 Finder 中显示", false)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    reveal_in_finder(&p6);
+                                    cx.notify();
+                                }),
+                            )
+                            .into_any_element(),
+                    );
+                    list.push(
+                        menu_btn("em-trash", "移入废纸篓 (⌘⌫)", true)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, cx| {
+                                    this.context_menu = None;
+                                    this.on_trash_selected(&TrashSelected, w, cx);
+                                }),
+                            )
+                            .into_any_element(),
+                    );
+                }
                 (position, list)
             }
             ContextMenuState::Directory { dir, position } => {
@@ -456,7 +561,7 @@ impl WorkspaceView {
             }
         };
 
-        let menu_w = 180.0_f32;
+        let menu_w = 216.0_f32;
         let menu_h = (items.len() as f32) * 30.0 + 12.0;
         let vp = window.viewport_size();
         let max_x = (f32::from(vp.width) - menu_w - 8.0).max(8.0);

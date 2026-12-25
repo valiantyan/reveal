@@ -212,7 +212,7 @@ impl WorkspaceView {
         self.trash_paths_async(selected, cx);
     }
 
-    pub(super) fn on_permanent_delete(
+    pub(crate) fn on_permanent_delete(
         &mut self,
         _: &PermanentDeleteSelected,
         _: &mut Window,

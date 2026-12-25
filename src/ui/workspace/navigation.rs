@@ -111,6 +111,7 @@ impl WorkspaceView {
     pub(crate) fn reload_active_tab(&mut self, cx: &mut Context<Self>) {
         self.renaming_path = None;
         self.context_menu = None;
+        self.cancel_marquee();
         self.clear_search_results();
         if self.tab_bar.active().is_pinned_directory() && self.search.scope == SearchScope::Global {
             self.search.scope = SearchScope::Folder;
