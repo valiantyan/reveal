@@ -248,7 +248,7 @@ impl WorkspaceView {
                 let cut_paths = Arc::new(self.services.clipboard.cut_paths_snapshot());
                 let has_trailing_space = self.can_open_directory_context_menu();
                 let list_rows = item_count + usize::from(has_trailing_space);
-                uniform_list(
+                let list_el = uniform_list(
                     "file-list",
                     list_rows,
                     cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
@@ -306,6 +306,71 @@ impl WorkspaceView {
                             let p_rclick = path.clone();
                             let p_drop = path.clone();
 
+                            let name_content = if is_renaming {
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .overflow_hidden()
+                                    .child(icon_el)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .bg(colors.surface_bg)
+                                            .border_1()
+                                            .border_color(colors.accent)
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .child(this.rename_input.clone()),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                let mut handle = div()
+                                    .id(("row-drag-handle", idx))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .max_w_full()
+                                    .overflow_hidden()
+                                    .child(icon_el)
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(entry.name.clone()),
+                                    );
+                                if !is_selected {
+                                    handle = handle
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, _| {
+                                                this.pointer_on_drag_handle = true;
+                                            }),
+                                        )
+                                        .on_drag(drag_payload.clone(), |drag, _, _, cx| {
+                                            cx.new(|_| DragPreview {
+                                                label: drag.label.clone(),
+                                            })
+                                        })
+                                        .external_drag_payload(|drag: &DraggedFiles, _, _| {
+                                            drag.to_external_payload()
+                                        });
+                                }
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .child(handle)
+                                    .into_any_element()
+                            };
+
                             let mut row = div()
                                 .id(("row", idx))
                                 .w_full()
@@ -336,39 +401,7 @@ impl WorkspaceView {
                                         .text_color(text_col)
                                         .when(is_cut, |d| d.opacity(0.45))
                                         .cursor_pointer()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2p5()
-                                                .overflow_hidden()
-                                                .child(icon_el)
-                                                .child(if is_renaming {
-                                                    div()
-                                                        .flex_1()
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded_md()
-                                                        .bg(colors.surface_bg)
-                                                        .border_1()
-                                                        .border_color(colors.accent)
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            |_, _, cx| cx.stop_propagation(),
-                                                        )
-                                                        .child(this.rename_input.clone())
-                                                        .into_any_element()
-                                                } else {
-                                                    div()
-                                                        .flex_1()
-                                                        .overflow_hidden()
-                                                        .text_ellipsis()
-                                                        .whitespace_nowrap()
-                                                        .child(entry.name.clone())
-                                                        .into_any_element()
-                                                }),
-                                        )
+                                        .child(name_content)
                                         .child(
                                             div()
                                                 .w(px(90.0))
@@ -398,6 +431,15 @@ impl WorkspaceView {
                                                 .child(entry.kind_label()),
                                         ),
                                 )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, _| {
+                                        this.pointer_on_entry = true;
+                                        if is_selected {
+                                            this.pointer_on_drag_handle = true;
+                                        }
+                                    }),
+                                )
                                 .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                                     this.handle_entry_click(idx, p_click.clone(), ev, window, cx);
                                 }))
@@ -413,15 +455,19 @@ impl WorkspaceView {
                                             cx,
                                         );
                                     }),
-                                )
-                                .on_drag(drag_payload, |drag, _, _, cx| {
-                                    cx.new(|_| DragPreview {
-                                        label: drag.label.clone(),
+                                );
+
+                            if is_selected {
+                                row = row
+                                    .on_drag(drag_payload, |drag, _, _, cx| {
+                                        cx.new(|_| DragPreview {
+                                            label: drag.label.clone(),
+                                        })
                                     })
-                                })
-                                .external_drag_payload(|drag: &DraggedFiles, _, _| {
-                                    drag.to_external_payload()
-                                });
+                                    .external_drag_payload(|drag: &DraggedFiles, _, _| {
+                                        drag.to_external_payload()
+                                    });
+                            }
 
                             if browsable {
                                 row = row
@@ -444,14 +490,42 @@ impl WorkspaceView {
                             rows.push(row);
                         }
                         if has_trailing_space && range.end > item_count {
-                            rows.push(div().id("list-trailing-space").w_full().h(px(34.0)));
+                            rows.push(div().id("list-trailing-space").w_full().h(px(64.0)));
                         }
                         rows
                     }),
                 )
                 .track_scroll(&self.list_scroll)
-                .flex_1()
-                .into_any_element()
+                .flex_1();
+
+                let marquee_box = self.active_marquee_overlay_rect().map(|(x, y, w, h)| {
+                    div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(w))
+                        .h(px(h))
+                        .rounded(px(4.0))
+                        .bg(colors.accent.opacity(0.16))
+                        .border_1()
+                        .border_color(colors.accent.opacity(0.85))
+                });
+
+                div()
+                    .relative()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            this.handle_file_area_mouse_down(ev, window, cx);
+                        }),
+                    )
+                    .child(list_el)
+                    .when_some(marquee_box, |d, box_el| d.child(box_el))
+                    .into_any_element()
             })
             .into_any_element()
     }
@@ -476,7 +550,7 @@ impl WorkspaceView {
         let cut_paths = Arc::new(self.services.clipboard.cut_paths_snapshot());
         let has_trailing_space = self.can_open_directory_context_menu();
         let grid_rows = row_count + usize::from(has_trailing_space);
-        uniform_list(
+        let grid_el = uniform_list(
             "file-grid",
             grid_rows,
             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
@@ -558,6 +632,13 @@ impl WorkspaceView {
                             })
                             .when(is_cut, |d| d.opacity(0.45))
                             .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, _| {
+                                    this.pointer_on_entry = true;
+                                    this.pointer_on_drag_handle = true;
+                                }),
+                            )
                             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                                 this.handle_entry_click(idx, p_click.clone(), ev, window, cx);
                             }))
@@ -641,7 +722,35 @@ impl WorkspaceView {
             }),
         )
         .track_scroll(&self.grid_scroll)
-        .flex_1()
-        .into_any_element()
+        .flex_1();
+
+        let marquee_box = self.active_marquee_overlay_rect().map(|(x, y, w, h)| {
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(w))
+                .h(px(h))
+                .rounded(px(4.0))
+                .bg(colors.accent.opacity(0.16))
+                .border_1()
+                .border_color(colors.accent.opacity(0.85))
+        });
+
+        div()
+            .relative()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    this.handle_file_area_mouse_down(ev, window, cx);
+                }),
+            )
+            .child(grid_el)
+            .when_some(marquee_box, |d, box_el| d.child(box_el))
+            .into_any_element()
     }
 }

@@ -357,6 +357,7 @@ impl WorkspaceView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_marquee();
         let next = match self.tab_bar.active().view_mode {
             ViewMode::List => ViewMode::Grid,
             ViewMode::Grid => ViewMode::List,
@@ -412,6 +413,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_marquee();
         let sessions_edit_visible = self.tab_bar.active().is_sessions_tab()
             && self.search.results.is_none()
             && self.sessions_page.read(cx).is_editing();

@@ -13,6 +13,7 @@ use self::background::{
     MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, capture_window_bounds, resolve_window_bounds,
 };
 use self::search::SearchState;
+use self::selection::MarqueeState;
 use crate::config::{
     AppConfig, BookmarkStore, PersistedWindowBounds, PersistedWindowMode, SessionState, ThemeMode,
     WindowSession,
@@ -182,6 +183,12 @@ pub struct WorkspaceView {
 
     // 浮层与交互反馈
     pub(crate) context_menu: Option<ContextMenuState>,
+    marquee: Option<MarqueeState>,
+    marquee_scroll_gen: u64,
+    marquee_autoscroll_running: bool,
+    pointer_on_drag_handle: bool,
+    pointer_on_entry: bool,
+    suppress_next_click: bool,
     pub(crate) active_transfers: HashMap<u64, TransferProgress>,
     pub(crate) conflict_queue: VecDeque<ConflictPrompt>,
     pub(crate) conflict_apply_all: bool,
@@ -617,6 +624,12 @@ impl WorkspaceView {
             rename_input,
             show_settings: false,
             context_menu: None,
+            marquee: None,
+            marquee_scroll_gen: 0,
+            marquee_autoscroll_running: false,
+            pointer_on_drag_handle: false,
+            pointer_on_entry: false,
+            suppress_next_click: false,
             active_transfers: HashMap::new(),
             conflict_queue: VecDeque::new(),
             conflict_apply_all: false,
@@ -776,6 +789,34 @@ impl Render for WorkspaceView {
                 .update(cx, |m, _| m.set_theme_mode(mode));
         }
         let overlays = self.render_overlays(colors, window, cx);
+        let marquee_entity = cx.entity().clone();
+        let marquee_listener = gpui::canvas(
+            |_, _, _| {},
+            move |_, _, window, _cx| {
+                let for_move = marquee_entity.clone();
+                window.on_mouse_event(move |ev: &gpui::MouseMoveEvent, phase, _, cx| {
+                    if phase == gpui::DispatchPhase::Capture && for_move.read(cx).marquee.is_some()
+                    {
+                        for_move.update(cx, |this, cx| {
+                            this.handle_marquee_mouse_move(ev, cx);
+                        });
+                    }
+                });
+                let for_up = marquee_entity.clone();
+                window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, _, cx| {
+                    if phase == gpui::DispatchPhase::Capture
+                        && ev.button == MouseButton::Left
+                        && for_up.read(cx).marquee.is_some()
+                    {
+                        for_up.update(cx, |this, cx| {
+                            this.finish_marquee(cx);
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0();
 
         div()
             .relative()
@@ -883,6 +924,7 @@ impl Render for WorkspaceView {
                     ),
             )
             .child(self.render_status_bar(colors))
+            .child(marquee_listener)
             .children(overlays)
     }
 }
